@@ -205,11 +205,11 @@ class Distillation:
         self.student.detach_hidden_state()
 
         # Construct the loss dictionary
-        loss_dict = {"behavior": mean_behavior_loss}
+        loss_dict = {"Loss/behavior": mean_behavior_loss}
         if self.aux_obs_group is not None:
-            loss_dict["aux"] = mean_aux_loss
+            loss_dict["Loss/aux"] = mean_aux_loss
         if self.teacher_action_prob_init > 0.0:
-            loss_dict["teacher_action_prob"] = self.teacher_action_prob
+            loss_dict["Train/teacher_action_prob"] = self.teacher_action_prob
 
         return loss_dict
 
@@ -373,7 +373,7 @@ class Distillation:
         This function is called after the backward pass to synchronize the gradients across all GPUs.
         """
         # Create a tensor to store the gradients
-        grads = [param.grad.view(-1) for param in self.student.parameters() if param.grad is not None]
+        grads = [param.grad.reshape(-1) for param in self.student.parameters() if param.grad is not None]
         all_grads = torch.cat(grads)
         # Average the gradients across all GPUs
         torch.distributed.all_reduce(all_grads, op=torch.distributed.ReduceOp.SUM)

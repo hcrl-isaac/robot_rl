@@ -116,7 +116,8 @@ class TestSAC:
         assert off._backup_alpha() == 0.0
         _collect(off, off_env, steps=8)
         losses = off.update()
-        assert all(torch.isfinite(torch.tensor(losses[k])) for k in ("critic_1", "critic_2", "actor", "alpha"))
+        keys = ("Loss/critic_1", "Loss/critic_2", "Loss/actor", "Loss/alpha")
+        assert all(torch.isfinite(torch.tensor(losses[k])) for k in keys)
 
     def test_act_shape_and_bounds(self) -> None:
         """act() returns a bounded [num_envs, num_actions] action."""

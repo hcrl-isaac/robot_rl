@@ -601,7 +601,7 @@ class TestCriticOnActorWindows:
         alg.replay_buffer.sample_mini_batch = record
         losses, diag = alg.update()
         assert flat_groups == [()]  # only the end-of-update reward check; no flat critic batch
-        for key in ("critic_1", "critic_2", "actor", "alpha"):
+        for key in ("Loss/critic_1", "Loss/critic_2", "Loss/actor", "Loss/alpha"):
             assert torch.isfinite(torch.tensor(losses[key])), key
         assert "Critic/td_abs" in diag and "Critic/q_pi_gap" in diag
         assert any(not torch.equal(a, p) for a, p in zip(critic_before, alg.critic_parameters, strict=True))

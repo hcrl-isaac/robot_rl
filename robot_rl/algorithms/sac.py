@@ -491,7 +491,22 @@ class SAC:
                     aux_loss = nn.functional.mse_loss(pred, target)
                     actor_loss = actor_loss + self.aux_loss_weight * aux_loss
                     _acc("Loss/actor_aux", aux_loss.detach())
+                    _acc("Loss/actor_rl", rl_term.detach())
                     _acc("Actor/aux_abs_err", (pred - target).detach().abs().mean())
+                    err = (pred - target).detach()
+                    r2 = 1.0 - err.pow(2).mean(0) / target.var(0, unbiased=False).clamp_min(1e-8)
+                    _acc("Actor/aux_r2", r2.mean())
+                    for i in range(r2.numel()):
+                        _acc(f"Actor/aux_r2/{i}", r2[i])
+                    if num_updates == 0:
+                        # how hard each term pulls the shared head input, to set the aux weight against the RL loss
+                        # the aux path is the plain head alone; the RL path runs through compiled modules, so its
+                        # share is read off the total in a hook on the real backward
+                        g_aux = torch.autograd.grad(self.aux_loss_weight * aux_loss, latent, retain_graph=True)[0]
+                        _acc("Actor/grad_norm_latent_aux", g_aux.norm())
+                        latent.register_hook(
+                            lambda g, g_aux=g_aux: _acc("Actor/grad_norm_latent_rl", (g - g_aux).norm())
+                        )
                 if self.attn_target_group is not None:
                     uvv = train_obs[self.attn_target_group].reshape(flat, -1)
                     visible = uvv[:, 2]

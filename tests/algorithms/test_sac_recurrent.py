@@ -331,6 +331,15 @@ class TestRecurrentSAC:
         _, diag = alg.update()
         assert "Loss/actor_aux" in diag and diag["Loss/actor_aux"] > 0
         assert torch.isfinite(torch.tensor(diag["Actor/aux_abs_err"]))
+        # the fit per target dim and the pull of each loss on the shared head input, for setting the aux weight
+        assert {f"Actor/aux_r2/{i}" for i in range(3)} <= diag.keys() and diag["Actor/aux_r2"] <= 1.0
+        assert diag["Actor/grad_norm_latent_aux"] > 0 and diag["Actor/grad_norm_latent_rl"] > 0
+        assert "Loss/actor_rl" in diag
+
+    def test_aux_group_missing_from_obs_raises(self) -> None:
+        """An aux group the env does not provide fails at construction instead of training without the head."""
+        with pytest.raises(KeyError):
+            _build(aux_obs_group="absent")
 
     def test_no_aux_head_by_default(self) -> None:
         """Without an aux group the actor has no aux head and the update reports no aux loss."""

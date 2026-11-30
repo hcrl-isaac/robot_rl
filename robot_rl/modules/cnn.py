@@ -426,6 +426,7 @@ class FeatureNormalization(EmpiricalNormalization):
         return (x - self._mean) / (self._std + self.eps)
 
     @torch.jit.unused
+    @torch.compiler.disable
     def update(self, x: torch.Tensor) -> None:
         """Move the running mean and variance toward this batch's by ``momentum``; the first batch sets them."""
         if not self.training:

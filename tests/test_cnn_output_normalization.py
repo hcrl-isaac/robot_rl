@@ -89,3 +89,14 @@ def test_first_batch_sets_the_statistics() -> None:
     with torch.no_grad():
         norm(x)
     assert torch.allclose(norm.mean, x.mean(0), atol=1e-5)
+
+
+def test_compiled_training_forward_updates_the_statistics() -> None:
+    """Under torch.compile the statistic update runs eagerly, so a training forward still moves them."""
+    net = CNN(**KW, output_normalization=True).train()
+    compiled = torch.compile(net)
+    with torch.no_grad():
+        compiled(torch.rand(32, 4, 54, 96))
+        before = net[len(net) - 1].mean
+        compiled(torch.rand(32, 4, 54, 96) + 1.0)
+    assert not torch.equal(net[len(net) - 1].mean, before)

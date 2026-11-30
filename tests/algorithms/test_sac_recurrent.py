@@ -336,6 +336,11 @@ class TestRecurrentSAC:
         assert diag["Actor/grad_norm_latent_aux"] > 0 and diag["Actor/grad_norm_latent_rl"] > 0
         assert "Loss/actor_rl" in diag
 
+    def test_aux_group_missing_from_obs_raises(self) -> None:
+        """An aux group the env does not provide fails at construction instead of training without the head."""
+        with pytest.raises(KeyError):
+            _build(aux_obs_group="absent")
+
     def test_no_aux_head_by_default(self) -> None:
         """Without an aux group the actor has no aux head and the update reports no aux loss."""
         alg, env = _build()

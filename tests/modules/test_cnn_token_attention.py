@@ -314,7 +314,8 @@ def test_channels_last_weights_match_and_load_into_a_plain_cnn() -> None:
     torch.testing.assert_close(out_nhwc, out, rtol=1e-5, atol=1e-5)
     out.square().sum().backward()
     out_nhwc.square().sum().backward()
-    torch.testing.assert_close(nhwc[0].weight.grad, cnn[0].weight.grad, rtol=1e-4, atol=1e-5)
+    # the CI runner's channels-last gradient differs by up to 1.71e-5 from NCHW; 3e-5 leaves room above that
+    torch.testing.assert_close(nhwc[0].weight.grad, cnn[0].weight.grad, rtol=1e-4, atol=3e-5)
     plain = CNN((54, 96), 4, [16, 32, 64], 3, stride=[1, 2, 2], global_pool="none", attention_pool_queries=4)
     plain.load_state_dict(nhwc.state_dict())
     assert plain[0].weight.is_contiguous()

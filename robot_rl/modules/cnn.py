@@ -44,6 +44,7 @@ class CNN(nn.Sequential):
         attention_pool_memory_norm: bool = False,
         attention_pool_memory_share: float = 0.0,
         output_normalization: bool = False,
+        output_normalization_momentum: float = 1e-4,
     ) -> None:
         """Initialize the CNN.
 
@@ -77,6 +78,7 @@ class CNN(nn.Sequential):
             attention_pool_memory_share: If above 0, queries are LN(learned) + share * LN(shift) instead: memory can
                 only tilt each learned query by this fraction of its length. Overrides ``attention_pool_memory_norm``.
             output_normalization: Normalize the output features by their running mean and std.
+            output_normalization_momentum: Weight of each update's batch in those running statistics (an EMA).
         """
         super().__init__()
 
@@ -161,7 +163,7 @@ class CNN(nn.Sequential):
             self._output_dim = attention_pool_queries * last_channels
             self.output_normalization = output_normalization
             if output_normalization:
-                layers.append(FeatureNormalization(self._output_dim))
+                layers.append(FeatureNormalization(self._output_dim, output_normalization_momentum))
             for idx, layer in enumerate(layers):
                 self.add_module(f"{idx}", layer)
             return
@@ -200,7 +202,7 @@ class CNN(nn.Sequential):
         if output_normalization:
             if not flatten:
                 raise ValueError("output_normalization requires a flat output (flatten=True or attention pooling).")
-            layers.append(FeatureNormalization(self._output_dim))
+            layers.append(FeatureNormalization(self._output_dim, output_normalization_momentum))
 
         # Register the layers
         for idx, layer in enumerate(layers):
@@ -402,16 +404,19 @@ class FeatureNormalization(EmpiricalNormalization):
 
     At init a CNN maps very different frames to nearly the same feature vector; centering and scaling each feature by
     its running statistics removes that shared part, so the networks downstream see frame differences from the start.
+    The statistics are an exponential moving average, so they keep following an encoder that trains alongside them.
     """
 
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, momentum: float = 1e-4) -> None:
         """Initialize the normalization.
 
         Args:
             dim: Width of the encoder's flat output.
+            momentum: Weight of each update's batch statistics in the running ones.
         """
         # init features spread ~0.04 per unit, so the state normalizer's eps of 0.01 would swamp them
         super().__init__(dim, eps=1e-5)
+        self.momentum = momentum
         self.is_output_norm = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -419,3 +424,18 @@ class FeatureNormalization(EmpiricalNormalization):
         if self.training and not torch.jit.is_scripting():
             self.update(x.detach())
         return (x - self._mean) / (self._std + self.eps)
+
+    @torch.jit.unused
+    def update(self, x: torch.Tensor) -> None:
+        """Move the running mean and variance toward this batch's by ``momentum``; the first batch sets them."""
+        if not self.training:
+            return
+        x = x.reshape(-1, x.shape[-1])
+        mean_x = x.mean(dim=0, keepdim=True)
+        var_x = x.var(dim=0, unbiased=False, keepdim=True)
+        rate = 1.0 if int(self.count) == 0 else self.momentum
+        self.count += x.shape[0]
+        self._mean.lerp_(mean_x, rate)
+        self._var.lerp_(var_x, rate)
+        # in place, so statistics updated under inference_mode stay usable by compiled autograd graphs
+        self._std.copy_(torch.sqrt(self._var))

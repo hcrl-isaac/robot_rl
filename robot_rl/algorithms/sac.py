@@ -500,10 +500,13 @@ class SAC:
                         _acc(f"Actor/aux_r2/{i}", r2[i])
                     if num_updates == 0:
                         # how hard each term pulls the shared head input, to set the aux weight against the RL loss
-                        g_rl = torch.autograd.grad(rl_term, latent, retain_graph=True)[0]
+                        # the aux path is the plain head alone; the RL path runs through compiled modules, so its
+                        # share is read off the total in a hook on the real backward
                         g_aux = torch.autograd.grad(self.aux_loss_weight * aux_loss, latent, retain_graph=True)[0]
-                        _acc("Actor/grad_norm_latent_rl", g_rl.norm())
                         _acc("Actor/grad_norm_latent_aux", g_aux.norm())
+                        latent.register_hook(
+                            lambda g, g_aux=g_aux: _acc("Actor/grad_norm_latent_rl", (g - g_aux).norm())
+                        )
                 if self.attn_target_group is not None:
                     uvv = train_obs[self.attn_target_group].reshape(flat, -1)
                     visible = uvv[:, 2]

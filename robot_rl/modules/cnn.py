@@ -10,6 +10,7 @@ import math
 import torch
 from torch import nn as nn
 
+from robot_rl.modules.normalization import EmpiricalNormalization
 from robot_rl.utils import get_param, resolve_nn_activation
 
 
@@ -42,6 +43,7 @@ class CNN(nn.Sequential):
         attention_pool_latent_layers: int = 0,
         attention_pool_memory_norm: bool = False,
         attention_pool_memory_share: float = 0.0,
+        output_normalization: bool = False,
     ) -> None:
         """Initialize the CNN.
 
@@ -74,6 +76,7 @@ class CNN(nn.Sequential):
                 behind a gate that starts at 0, so memory cannot outgrow the learned queries or sharpen attention.
             attention_pool_memory_share: If above 0, queries are LN(learned) + share * LN(shift) instead: memory can
                 only tilt each learned query by this fraction of its length. Overrides ``attention_pool_memory_norm``.
+            output_normalization: Normalize the output features by their running mean and std.
         """
         super().__init__()
 
@@ -156,6 +159,9 @@ class CNN(nn.Sequential):
             self.memory_dim = attention_pool_memory_dim
             self._output_channels = None
             self._output_dim = attention_pool_queries * last_channels
+            self.output_normalization = output_normalization
+            if output_normalization:
+                layers.append(FeatureNormalization(self._output_dim))
             for idx, layer in enumerate(layers):
                 self.add_module(f"{idx}", layer)
             return
@@ -189,6 +195,12 @@ class CNN(nn.Sequential):
             # a compact, normalized image code instead of every raw cell feeding the next network
             layers += [nn.Linear(self._output_dim, flatten_proj_dim), nn.LayerNorm(flatten_proj_dim), nn.Tanh()]
             self._output_dim = flatten_proj_dim
+
+        self.output_normalization = output_normalization
+        if output_normalization:
+            if not flatten:
+                raise ValueError("output_normalization requires a flat output (flatten=True or attention pooling).")
+            layers.append(FeatureNormalization(self._output_dim))
 
         # Register the layers
         for idx, layer in enumerate(layers):
@@ -224,13 +236,17 @@ class CNN(nn.Sequential):
             if hasattr(layer, "num_queries"):
                 if pool:
                     x = layer(x, cond)
+            elif hasattr(layer, "is_output_norm"):
+                if pool:
+                    x = layer(x)
             else:
                 x = layer(x)
         return x
 
     def attention_pool(self, fmap: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
         """Apply the attention pooling alone to a feature map from ``forward(x, pool=False)``."""
-        return self[len(self) - 1](fmap, cond)
+        x = self[len(self) - 2 if self.output_normalization else len(self) - 1](fmap, cond)
+        return self[len(self) - 1](x) if self.output_normalization else x
 
 
 def _compute_padding(input_hw: tuple[int, int], kernel: int, stride: int, dilation: int) -> tuple[int, int]:
@@ -379,3 +395,27 @@ class AttentionPool(nn.Module):
         for block in self.latent:
             pooled = block(pooled.transpose(1, 2).unsqueeze(-1)).squeeze(-1).transpose(1, 2)
         return self.norm_out(pooled.flatten(1))
+
+
+class FeatureNormalization(EmpiricalNormalization):
+    """Running mean/std normalization of an encoder's output features, updated from its training-mode inputs.
+
+    At init a CNN maps very different frames to nearly the same feature vector; centering and scaling each feature by
+    its running statistics removes that shared part, so the networks downstream see frame differences from the start.
+    """
+
+    def __init__(self, dim: int) -> None:
+        """Initialize the normalization.
+
+        Args:
+            dim: Width of the encoder's flat output.
+        """
+        # init features spread ~0.04 per unit, so the state normalizer's eps of 0.01 would swamp them
+        super().__init__(dim, eps=1e-5)
+        self.is_output_norm = True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Update the running statistics (training mode only), then normalize."""
+        if self.training and not torch.jit.is_scripting():
+            self.update(x.detach())
+        return (x - self._mean) / (self._std + self.eps)

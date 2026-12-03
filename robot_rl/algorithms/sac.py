@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import torch
 import torch.nn as nn
@@ -16,6 +17,7 @@ from typing import Any
 from robot_rl.env import VecEnv
 from robot_rl.extensions import RandomNetworkDistillation, Symmetry, resolve_rnd_config, resolve_symmetry_config
 from robot_rl.models import FuseModel, MLPModel
+from robot_rl.models.sequence_estimator import SequenceEstimator
 from robot_rl.modules import TargetNetwork
 from robot_rl.modules.rnn import HiddenState
 from robot_rl.storage import ReplayBuffer
@@ -67,11 +69,26 @@ class SAC:
         n_steps: int = 1,
         seq_len: int = 16,
         burn_in: int = 8,
+        num_windows: int | None = None,
+        critic_sees_hidden: bool = False,
+        window_episode_start: bool = False,
         aux_obs_group: str | None = None,
         aux_loss_weight: float = 1.0,
         attn_target_group: str | None = None,
         attn_loss_weight: float = 1.0,
+        estimator: SequenceEstimator | None = None,
+        estimator_obs_group: str | None = None,
+        estimator_view_group: str | None = None,
+        window_priority_group: str | None = None,
+        window_priority: float = 1.0,
+        window_priority_anneal_updates: int = 0,
+        estimator_learning_rate: float = 1e-3,
         compile_mode: str | None = None,
+        encoder_bf16: bool = False,
+        compile_encoder: bool = False,
+        cudnn_benchmark: bool = True,
+        encoder_channels_last: bool = True,
+        allow_tf32: bool = False,
         device: str = "cpu",
         rnd_cfg: dict | None = None,
         symmetry_cfg: dict | None = None,
@@ -80,6 +97,8 @@ class SAC:
     ) -> None:
         """Initialize the SAC algorithm. See the module docstring for the design."""
         self.device = device
+        # bf16 autocast of the recurrent actor's encoding in the updates (image encoders); heads and log-probs stay fp32
+        self.encoder_bf16 = encoder_bf16 and str(device).startswith("cuda")
         self.is_multi_gpu = multi_gpu_cfg is not None
         if multi_gpu_cfg is not None:
             self.gpu_global_rank = multi_gpu_cfg["global_rank"]
@@ -98,6 +117,22 @@ class SAC:
 
         # Models
         self.actor = actor.to(device)
+        on_cuda = str(device).startswith("cuda")
+        if on_cuda and getattr(self.actor, "cnns", None):
+            # the update's conv shapes are fixed, so cuDNN's per-shape algorithm search pays for itself at once
+            torch.backends.cudnn.benchmark = torch.backends.cudnn.benchmark or cudnn_benchmark
+            if encoder_channels_last:
+                # NHWC weights let cuDNN skip the per-call NCHW<->NHWC transposes around every bf16 conv
+                for cnn in self.actor.cnns.values():
+                    cnn.to(memory_format=torch.channels_last)
+        if allow_tf32 and on_cuda:
+            # process-wide: TF32 matmuls and convs carry ~1e-3 relative error
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        if compile_encoder and on_cuda:
+            # in place, so the state-dict keys and checkpoints are unchanged
+            for cnn in getattr(self.actor, "cnns", {}).values():
+                cnn.compile()
         self.critic_1 = critic_1.to(device)
         self.critic_2 = critic_2.to(device)
         self.critic_1_target = TargetNetwork(self.critic_1, tau).to(device)
@@ -122,12 +157,36 @@ class SAC:
         self.recurrent = actor.is_recurrent
         self.seq_len = seq_len
         self.burn_in = burn_in
+        # windows per actor update; None sizes them so the loss steps add up to one minibatch
+        self.num_windows = num_windows
+        # the critics read the actor's (detached) recurrent latent and train on the actor's own windows, so an
+        # action is valued given the memory that produced it, at the latents the actor update queries
+        self.critic_sees_hidden = bool(critic_sees_hidden) and self.recurrent
+        self.window_episode_start = window_episode_start
         # supervised target for the recurrent actor's aux head (e.g. privileged ball position)
         self.aux_obs_group = aux_obs_group
         self.aux_loss_weight = aux_loss_weight
         # (u, v, visible) target cell for an attention actor's cross-modal attention
         self.attn_target_group = attn_target_group
         self.attn_loss_weight = attn_loss_weight
+        # a separate supervised estimator of a privileged group, fed to no network; the view group's last
+        # column flags the steps where the actor saw the quantity, so masked and visible error log apart
+        self.estimator = estimator.to(device) if estimator is not None else None
+        self.estimator_obs_group = estimator_obs_group
+        self.estimator_view_group = estimator_view_group
+        # recurrent windows where the seen flag in this group drops are drawn `window_priority` times as often,
+        # annealed linearly to uniform over `window_priority_anneal_updates` updates (0 keeps it fixed)
+        self.window_priority_group = window_priority_group
+        self.window_priority = window_priority
+        self.window_priority_anneal_updates = window_priority_anneal_updates
+        self._num_recurrent_updates = 0
+        if self.estimator is not None and self.is_multi_gpu:
+            raise ValueError("The supervised estimator is single-GPU only.")
+        self.estimator_optimizer = (
+            torch.optim.Adam(self.estimator.parameters(), lr=estimator_learning_rate)
+            if self.estimator is not None
+            else None
+        )
         # mean |h| over rollout steps since the last update, to compare against the training-side state
         self._rollout_hidden_abs = torch.zeros((), device=device)
         self._rollout_hidden_steps = 0
@@ -300,14 +359,14 @@ class SAC:
         if self.auto_alpha:
             self.alpha = self.log_alpha.exp().item()
         loss_dict = {
-            "critic_1": mean_critic_1_loss.item() / n_updates,
-            "critic_2": mean_critic_2_loss.item() / n_updates,
-            "actor": mean_actor_loss.item() / max(num_actor_updates, 1),
-            "alpha": mean_alpha_loss.item() / n_updates if self.auto_alpha else 0.0,
-            "alpha_value": self.alpha,
+            "Loss/critic_1": mean_critic_1_loss.item() / n_updates,
+            "Loss/critic_2": mean_critic_2_loss.item() / n_updates,
+            "Loss/actor": mean_actor_loss.item() / max(num_actor_updates, 1),
+            "Loss/alpha": mean_alpha_loss.item() / n_updates if self.auto_alpha else 0.0,
+            "Train/alpha": self.alpha,
         }
         if self.rnd:
-            loss_dict["rnd"] = mean_rnd_loss.item() / n_updates
+            loss_dict["Loss/rnd"] = mean_rnd_loss.item() / n_updates
         return loss_dict
 
     def _update_recurrent(self) -> tuple[dict, dict]:
@@ -315,27 +374,49 @@ class SAC:
 
         The critics are feedforward, so they train on independent transitions exactly as in the plain
         update; their bootstrap action comes from the actor holding the state stepped from the stored
-        one. The actor trains on contiguous windows replayed from their stored starting state: the
-        burn-in prefix under no-grad, then the loss steps, with the state zeroed at every episode start.
+        one. The actor trains on contiguous windows replayed from their stored starting state: the burn-in prefix under
+        no-grad, then the loss steps, with the state zeroed at every episode start.
         """
         sums = {"critic_1": 0.0, "critic_2": 0.0, "actor": 0.0, "alpha": 0.0}
         diag: dict[str, float] = {}
         counts: dict[str, int] = {}
 
         def _acc(key: str, value: torch.Tensor | float) -> None:
-            diag[key] = diag.get(key, 0.0) + float(value)
+            # sums stay on the device and are read once at the end: a read per minibatch stalls the host
+            value = value.detach() if isinstance(value, torch.Tensor) else value
+            diag[key] = diag.get(key, 0.0) + value
             counts[key] = counts.get(key, 0) + 1
+
+        def _acc_diag(key: str, value: torch.Tensor | float) -> None:
+            if num_updates == 0:
+                _acc(key, value)
 
         num_updates = 0
         num_actor_updates = 0
         for _ in range(self.num_learning_epochs * self.num_mini_batches):
-            batch = self.replay_buffer.sample_sequences(self.seq_len, self.burn_in, self.device)
+            batch = self.replay_buffer.sample_sequences(
+                self.seq_len,
+                self.burn_in,
+                self.device,
+                num_windows=self.num_windows,
+                priority_group=self.window_priority_group,
+                priority=self._current_window_priority(),
+                episode_start=self.window_episode_start,
+                next_observations=self.critic_sees_hidden,
+            )
             if batch is None:
                 break
-            self._update_critics_recurrent(_acc)
+            if not self.critic_sees_hidden:
+                self._update_critics_recurrent(_acc)
+            if self.estimator is not None:
+                self._update_estimator(batch, _acc)
 
             burn = batch.burn_in
             obs, resets = batch.observations, batch.resets
+            if self.window_priority_group is not None:
+                seen = obs[self.window_priority_group][..., -1] > 0.5
+                lost = seen[:-1] & ~seen[1:] & ~(resets[1:] > 0)
+                _acc("Recurrent/window_loses_view", lost[max(burn - 1, 0) :].any(dim=0).float().mean())
             train_obs, train_resets = obs[burn:], resets[burn:]
             seq_len, batch_size = train_obs.batch_size
             flat = seq_len * batch_size
@@ -344,12 +425,19 @@ class SAC:
             with torch.no_grad():
                 h0 = batch.init_hidden
                 if burn > 0:
-                    _, h0 = self.actor.encode_sequence(obs[:burn], h0, resets[:burn])
-                self._recurrent_state_diagnostics(batch, h0, _acc)
+                    with self._encoder_autocast():
+                        _, h0 = self.actor.encode_sequence(obs[:burn], h0, resets[:burn])
+                    h0 = _to_float(h0)
+                if num_updates == 0:
+                    # diagnostics only: one window batch per call measures the same quantities
+                    self._recurrent_state_diagnostics(batch, h0, _acc)
+            if self.critic_sees_hidden:
+                self._update_critics_on_windows(batch, h0, _acc)
 
             # Alpha and actor on the window; gradients stop at the burn-in boundary.
-            latent, _ = self.actor.encode_sequence(train_obs, h0, train_resets)
-            latent = latent.reshape(flat, -1)
+            with self._encoder_autocast():
+                latent, _ = self.actor.encode_sequence(train_obs, h0, train_resets)
+            latent = latent.float().reshape(flat, -1)
             new_actions, logp = self.actor.act_and_log_prob_from_latent(latent)
             logp = logp.reshape(-1)
             with torch.no_grad():
@@ -367,13 +455,13 @@ class SAC:
                     torch.distributed.all_reduce(self.log_alpha.grad, op=torch.distributed.ReduceOp.SUM)
                     self.log_alpha.grad /= self.gpu_world_size
                 self.alpha_optimizer.step()
-                self.alpha = self.log_alpha.exp().item()
-                sums["alpha"] += alpha_loss.item()
+                sums["alpha"] += alpha_loss.detach()
             if self.update_step % self.policy_frequency == 0:
                 for p in self.critic_parameters:
                     p.requires_grad_(False)
-                q1_pi = self.critic_1(flat_obs, new_actions).view(-1)
-                q2_pi = self.critic_2(flat_obs, new_actions).view(-1)
+                pi_in = self._critic_input(new_actions, latent)
+                q1_pi = self.critic_1(flat_obs, pi_in).view(-1)
+                q2_pi = self.critic_2(flat_obs, pi_in).view(-1)
                 min_q_pi = torch.min(q1_pi, q2_pi)
                 rl_term = (self.log_alpha.exp().detach() * logp - min_q_pi).mean()
                 actor_loss = rl_term
@@ -382,7 +470,7 @@ class SAC:
                     pred = self.actor.aux_prediction(latent)  # type: ignore[attr-defined]
                     aux_loss = nn.functional.mse_loss(pred, target)
                     actor_loss = actor_loss + self.aux_loss_weight * aux_loss
-                    _acc("Actor/aux_loss", aux_loss.detach())
+                    _acc("Loss/actor_aux", aux_loss.detach())
                     _acc("Actor/aux_abs_err", (pred - target).detach().abs().mean())
                 if self.attn_target_group is not None:
                     uvv = train_obs[self.attn_target_group].reshape(flat, -1)
@@ -390,7 +478,7 @@ class SAC:
                     log_p = self.actor.attention_target_log_prob(uvv[:, :2])  # type: ignore[attr-defined]
                     attn_loss = -(log_p * visible).sum() / visible.sum().clamp(min=1.0)
                     actor_loss = actor_loss + self.attn_loss_weight * attn_loss
-                    _acc("Actor/attn_loss", attn_loss.detach())
+                    _acc("Loss/actor_attn", attn_loss.detach())
                     _acc(
                         "Actor/attn_target_prob", (log_p.detach().exp() * visible).sum() / visible.sum().clamp(min=1.0)
                     )
@@ -399,16 +487,19 @@ class SAC:
                 if self.is_multi_gpu:
                     self.reduce_parameters(self.actor_parameters)
                 _acc("Actor/grad_norm", nn.utils.clip_grad_norm_(self.actor_parameters, self.max_grad_norm))
-                _acc("Actor/grad_norm_rnn", _param_grad_norm(self.actor.rnn.parameters()))  # type: ignore[attr-defined]
-                _acc("Actor/grad_norm_cnn", _param_grad_norm(self.actor.cnns.parameters()))  # type: ignore[attr-defined]
+                _acc_diag("Actor/grad_norm_rnn", _param_grad_norm(self.actor.rnn.parameters()))  # type: ignore[attr-defined]
+                if hasattr(self.actor, "cnns"):
+                    _acc_diag("Actor/grad_norm_cnn", _param_grad_norm(self.actor.cnns.parameters()))
                 self.actor_optimizer.step()
                 for p in self.critic_parameters:
                     p.requires_grad_(True)
-                with torch.no_grad():
-                    # policy-action Q minus data-action Q: a growing gap is the actor exploiting critic error
-                    q_data = torch.min(self.critic_1(flat_obs, actions_b), self.critic_2(flat_obs, actions_b)).view(-1)
-                    _acc("Critic/q_pi_gap", (min_q_pi - q_data).mean())
-                sums["actor"] += actor_loss.item()
+                if num_updates == 0:
+                    with torch.no_grad():
+                        # policy-action Q minus data-action Q: a growing gap is the actor exploiting critic error
+                        data_in = self._critic_input(actions_b, latent)
+                        q_data = torch.min(self.critic_1(flat_obs, data_in), self.critic_2(flat_obs, data_in)).view(-1)
+                        _acc("Critic/q_pi_gap", (min_q_pi - q_data).mean())
+                sums["actor"] += actor_loss.detach()
                 num_actor_updates += 1
             self.critic_1_target.update()
             self.critic_2_target.update()
@@ -416,40 +507,141 @@ class SAC:
             sums["critic_2"] += self._last_critic_losses[1]
             self.update_step += 1
             num_updates += 1
+        if self.window_priority_group is not None:
+            _acc("Recurrent/window_priority", self._current_window_priority())
+            self._num_recurrent_updates += 1
+        with torch.no_grad():
+            # the flat and window samplers must agree with the buffer on the mean reward; a gap is a sampling bug
+            n = len(self.replay_buffer)
+            _acc("Buffer/reward_all", self.replay_buffer.rewards[:n].float().mean())
+            flat = self.replay_buffer.sample_mini_batch(self.device, obs_groups=())
+            _acc("Buffer/reward_flat_sample", flat.rewards.float().mean())
+            win = self.replay_buffer.sample_sequences(
+                self.seq_len,
+                self.burn_in,
+                self.device,
+                episode_start=self.window_episode_start,
+                next_observations=False,
+            )
+            if win is not None:
+                _acc("Buffer/reward_window_sample", win.rewards.float().mean())
         if self._rollout_hidden_steps > 0:
             _acc("Recurrent/hidden_abs_rollout", self._rollout_hidden_abs / self._rollout_hidden_steps)
             self._rollout_hidden_abs.zero_()
             self._rollout_hidden_steps = 0
+        if self.auto_alpha:
+            self.alpha = self.log_alpha.exp().item()
+        sums = {k: float(v) for k, v in sums.items()}
         n = max(num_updates, 1)
         losses = {
-            "critic_1": sums["critic_1"] / n,
-            "critic_2": sums["critic_2"] / n,
-            "actor": sums["actor"] / max(num_actor_updates, 1),
-            "alpha": sums["alpha"] / n if self.auto_alpha else 0.0,
-            "alpha_value": self.alpha,
+            "Loss/critic_1": sums["critic_1"] / n,
+            "Loss/critic_2": sums["critic_2"] / n,
+            "Loss/actor": sums["actor"] / max(num_actor_updates, 1),
+            "Loss/alpha": sums["alpha"] / n if self.auto_alpha else 0.0,
+            "Train/alpha": self.alpha,
         }
-        return losses, {k: v / counts[k] for k, v in diag.items()}
+        return losses, {k: float(v) / counts[k] for k, v in diag.items()}
+
+    def _current_window_priority(self) -> float:
+        """Return the window-priority weight for this update, annealed linearly to 1."""
+        if self.window_priority_group is None or self.window_priority_anneal_updates <= 0:
+            return self.window_priority
+        frac = min(1.0, self._num_recurrent_updates / self.window_priority_anneal_updates)
+        return self.window_priority + frac * (1.0 - self.window_priority)
+
+    def _critic_input(self, actions: torch.Tensor, latent: torch.Tensor | None) -> torch.Tensor:
+        """Fuse the critics' input: the action, plus the actor's detached latent when the critics read it."""
+        if not self.critic_sees_hidden:
+            return actions
+        return torch.cat([actions, latent.detach()], dim=-1)
+
+    def _update_critics_on_windows(
+        self, batch: ReplayBuffer.SequenceBatch, h0: HiddenState, acc: Callable[[str, torch.Tensor | float], None]
+    ) -> None:
+        """One twin-critic step on the loss steps of the actor's windows, with the actor's latents as input.
+
+        The latent at each step comes from the same window unroll the actor trains on; the bootstrap latent is one
+        more recurrent step through the stored next observation, so a timeout bootstraps through its true next state.
+        """
+        burn = batch.burn_in
+        obs, next_obs, resets = batch.observations[burn:], batch.next_observations[burn:], batch.resets[burn:]
+        seq_len, batch_size = obs.batch_size
+        flat = seq_len * batch_size
+        with torch.no_grad():
+            latent, _, states = self.actor.encode_sequence_with_states(obs, h0, resets)  # type: ignore[attr-defined]
+            latent = latent.reshape(flat, -1)
+            # (L, layers, B, H) -> (layers, L*B, H): each step's post-step state, flat like the observations
+            if isinstance(states, tuple):
+                state_flat = tuple(st.permute(1, 0, 2, 3).reshape(st.shape[1], flat, -1) for st in states)
+            else:
+                state_flat = states.permute(1, 0, 2, 3).reshape(states.shape[1], flat, -1)
+            flat_next_obs = next_obs.reshape(flat)
+            next_latent = self.actor.encode_step(flat_next_obs, state_flat)
+            next_actions, next_logp = self.actor.act_and_log_prob_from_latent(next_latent)
+            next_in = self._critic_input(next_actions, next_latent)
+            q1_t = self.critic_1_target(flat_next_obs, next_in).view(-1)
+            q2_t = self.critic_2_target(flat_next_obs, next_in).view(-1)
+            min_q_t = torch.min(q1_t, q2_t) - self.log_alpha.exp() * next_logp
+            rewards = batch.rewards[burn:].reshape(-1)
+            not_terminated = 1.0 - batch.next_terminated[burn:].reshape(-1).float()
+            target_q = rewards + self.gamma * not_terminated * min_q_t
+        flat_obs = obs.reshape(flat)
+        data_in = self._critic_input(batch.actions[burn:].reshape(flat, -1), latent)
+        self._critic_step(flat_obs, data_in, target_q, rewards, acc)
+
+    def _encoder_autocast(self) -> contextlib.AbstractContextManager:
+        """bf16 autocast for the actor's encoding when ``encoder_bf16`` is on; a no-op otherwise."""
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.encoder_bf16)
 
     def _update_critics_recurrent(self, acc: Callable[[str, torch.Tensor | float], None]) -> None:
         """One twin-critic step on independent transitions, bootstrapping through the recurrent actor.
 
-        The next-state action is sampled with the state the actor reaches from the stored pre-step
-        state through the step's observation, which is the rollout state up to staleness.
+        The next-state action is sampled with the state the actor reaches from the pre-step state stored at
+        the bootstrap step (the n-th step of an n-step sample) through that step's observation, which is the
+        rollout state up to staleness.
         """
-        batch = self.replay_buffer.sample_mini_batch(self.device)
-        obs_b, next_obs_b, actions_b = batch.observations, batch.next_observations, batch.actions
+        # the start step's actor groups are read only when the critics take the actor's latent there
+        groups = set(self.critic_1.obs_groups)
+        if self.critic_sees_hidden:
+            groups |= {*self.actor.obs_groups, *getattr(self.actor, "obs_groups_2d", [])}
+        batch = self.replay_buffer.sample_mini_batch(self.device, obs_groups=groups)
+        target_q, latent_b = self._flat_critic_target(batch)
+        data_in = self._critic_input(batch.actions, latent_b)
+        self._critic_step(batch.observations, data_in, target_q, batch.rewards.view(-1), acc)
+
+    @torch.no_grad()
+    def _flat_critic_target(self, batch: ReplayBuffer.Batch) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return a flat (n-step) batch's targets, and the actor's start-step latent if the critics read it."""
+        obs_b, next_obs_b = batch.observations, batch.next_observations
         rewards_b = batch.rewards.view(-1)
         not_terminated = 1.0 - batch.next_terminated.view(-1).float()
-        with torch.no_grad():
-            h_next = self.actor.step_state(obs_b, batch.hidden)
+        boot_obs = batch.bootstrap_observations if batch.bootstrap_observations is not None else obs_b
+        boot_hidden = batch.bootstrap_hidden if batch.bootstrap_hidden is not None else batch.hidden
+        with self._encoder_autocast():
+            h_next = self.actor.step_state(boot_obs, boot_hidden)
             next_latent = self.actor.encode_step(next_obs_b, h_next)
-            next_actions, next_logp = self.actor.act_and_log_prob_from_latent(next_latent)
-            q1_t = self.critic_1_target(next_obs_b, next_actions).view(-1)
-            q2_t = self.critic_2_target(next_obs_b, next_actions).view(-1)
-            min_q_t = torch.min(q1_t, q2_t) - self.log_alpha.exp() * next_logp
-            target_q = rewards_b + self._bootstrap_discount(batch) * not_terminated * min_q_t
-        q1 = self.critic_1(obs_b, actions_b).view(-1)
-        q2 = self.critic_2(obs_b, actions_b).view(-1)
+        h_next, next_latent = _to_float(h_next), next_latent.float()
+        next_actions, next_logp = self.actor.act_and_log_prob_from_latent(next_latent)
+        next_in = self._critic_input(next_actions, next_latent)
+        q1_t = self.critic_1_target(next_obs_b, next_in).view(-1)
+        q2_t = self.critic_2_target(next_obs_b, next_in).view(-1)
+        min_q_t = torch.min(q1_t, q2_t) - self.log_alpha.exp() * next_logp
+        target_q = rewards_b + self._bootstrap_discount(batch) * not_terminated * min_q_t
+        with self._encoder_autocast():
+            latent_b = self.actor.encode_step(obs_b, batch.hidden).float() if self.critic_sees_hidden else None
+        return target_q, latent_b
+
+    def _critic_step(
+        self,
+        obs: TensorDict,
+        data_in: torch.Tensor,
+        target_q: torch.Tensor,
+        rewards: torch.Tensor,
+        acc: Callable[[str, torch.Tensor | float], None],
+    ) -> None:
+        """One twin-critic gradient step of ``Q(obs, data_in)`` toward ``target_q``, logging its diagnostics."""
+        q1 = self.critic_1(obs, data_in).view(-1)
+        q2 = self.critic_2(obs, data_in).view(-1)
         critic_1_loss = nn.functional.mse_loss(q1, target_q)
         critic_2_loss = nn.functional.mse_loss(q2, target_q)
         self.critic_optimizer.zero_grad()
@@ -458,12 +650,12 @@ class SAC:
             self.reduce_parameters(self.critic_parameters)
         acc("Critic/grad_norm", nn.utils.clip_grad_norm_(self.critic_parameters, self.max_grad_norm))
         self.critic_optimizer.step()
-        self._last_critic_losses = (critic_1_loss.item(), critic_2_loss.item())
+        self._last_critic_losses = (critic_1_loss.detach(), critic_2_loss.detach())
         with torch.no_grad():
             acc("Critic/q_data", q1.mean())
             acc("Critic/q_target", target_q.mean())
             acc("Critic/td_abs", (q1 - target_q).abs().mean())
-            acc("Critic/reward", rewards_b.mean())
+            acc("Critic/reward", rewards.mean())
 
     def _recurrent_state_diagnostics(
         self, batch: ReplayBuffer.SequenceBatch, h0: HiddenState, acc: Callable[[str, torch.Tensor | float], None]
@@ -643,6 +835,32 @@ class SAC:
         if self.recurrent:
             self.actor.reset()
 
+    def _update_estimator(
+        self, batch: ReplayBuffer.SequenceBatch, acc: Callable[[str, torch.Tensor | float], None]
+    ) -> None:
+        """Fit the estimator on a sampled window and log its error on all, masked and visible steps."""
+        obs, burn = batch.observations, batch.burn_in
+        x = torch.cat([obs[g] for g in self.actor.obs_groups if obs[g].dim() == 3], dim=-1)
+        pred = self.estimator(x, batch.resets)[burn:]  # type: ignore[misc]
+        target = obs[self.estimator_obs_group][burn:]
+        loss = nn.functional.mse_loss(pred, target)
+        self.estimator_optimizer.zero_grad()  # type: ignore[union-attr]
+        loss.backward()
+        self.estimator_optimizer.step()  # type: ignore[union-attr]
+        with torch.no_grad():
+            err = (pred - target).abs().mean(-1)
+            acc("Loss/estimator", loss.detach())
+            acc("Estimator/abs_err", err.mean())
+            # what predicting the window's mean target would score, as a no-information floor
+            acc("Estimator/abs_err_mean_guess", (target - target.mean(dim=(0, 1))).abs().mean())
+            if self.estimator_view_group is not None:
+                seen = obs[self.estimator_view_group][burn:, :, -1] > 0.5
+                acc("Estimator/masked_frac", (~seen).float().mean())
+                if (~seen).any():
+                    acc("Estimator/abs_err_masked", err[~seen].mean())
+                if seen.any():
+                    acc("Estimator/abs_err_visible", err[seen].mean())
+
     def save(self) -> dict:
         """Return a dict of model/optimizer/temperature states for checkpointing."""
         saved = {
@@ -657,6 +875,8 @@ class SAC:
             saved["alpha_optimizer_state_dict"] = self.alpha_optimizer.state_dict()
         if self.rnd:
             saved["rnd_state_dict"] = self.rnd.state_dict()
+        if self.estimator is not None:
+            saved["estimator_state_dict"] = self.estimator.state_dict()
         return saved
 
     def load(self, loaded_dict: dict, load_cfg: dict | None = None, strict: bool = True) -> bool:
@@ -681,6 +901,8 @@ class SAC:
                 self.alpha = self.log_alpha.exp().item()
         if load_cfg.get("rnd") and self.rnd and "rnd_state_dict" in loaded_dict:
             self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
+        if self.estimator is not None and "estimator_state_dict" in loaded_dict:
+            self.estimator.load_state_dict(loaded_dict["estimator_state_dict"], strict=strict)
         return load_cfg.get("iteration", False)
 
     def broadcast_parameters(self) -> None:
@@ -695,7 +917,7 @@ class SAC:
 
     def reduce_parameters(self, parameters: list) -> None:
         """Average gradients across GPUs for the given parameters (in place)."""
-        grads = [p.grad.view(-1) for p in parameters if p.grad is not None]
+        grads = [p.grad.reshape(-1) for p in parameters if p.grad is not None]
         if not grads:
             return
         all_grads = torch.cat(grads)
@@ -728,17 +950,27 @@ class SAC:
         cfg["algorithm"] = resolve_symmetry_config(cfg["algorithm"], env)
 
         num_actions = env.num_actions
+        estimator_hidden_dim = cfg["algorithm"].pop("estimator_hidden_dim", 128)
         aux_group = cfg["algorithm"].get("aux_obs_group")
         if aux_group is not None:
             cfg["actor"]["aux_target_dim"] = obs[aux_group].shape[-1]
         actor: MLPModel = actor_class(obs, cfg["obs_groups"], "actor", num_actions, **cfg["actor"]).to(device)
-        # Twin Q-critics: generic FuseModel fusing obs + action -> scalar Q.
+        # Twin Q-critics: generic FuseModel fusing obs + action (+ the recurrent actor's latent) -> scalar Q.
+        critic_in = num_actions
+        if cfg["algorithm"].get("critic_sees_hidden", False) and actor.is_recurrent:
+            critic_in += actor.latent_dim  # type: ignore[attr-defined]
         critic_1: FuseModel = critic_class(
-            obs, cfg["obs_groups"], "critic", input_dims=[num_actions], output_dim=1, **cfg["critic"]
+            obs, cfg["obs_groups"], "critic", input_dims=[critic_in], output_dim=1, **cfg["critic"]
         ).to(device)
         critic_2: FuseModel = critic_class(
-            obs, cfg["obs_groups"], "critic", input_dims=[num_actions], output_dim=1, **cfg["critic"]
+            obs, cfg["obs_groups"], "critic", input_dims=[critic_in], output_dim=1, **cfg["critic"]
         ).to(device)
+
+        estimator = None
+        estimator_group = cfg["algorithm"].get("estimator_obs_group")
+        if estimator_group is not None:
+            input_dim = sum(obs[g].shape[-1] for g in actor.obs_groups if obs[g].dim() == 2)
+            estimator = SequenceEstimator(input_dim, obs[estimator_group].shape[-1], estimator_hidden_dim)
 
         buffer_size = int(cfg["algorithm"].get("replay_buffer_size", 1_000_000))
         capacity_per_env = 1 if inference else max(buffer_size // env.num_envs, 1)
@@ -762,6 +994,7 @@ class SAC:
             keep_terminal=True,
             n_steps=cfg["algorithm"].get("n_steps", 1),
             gamma=cfg["algorithm"].get("gamma", 0.99),
+            obs_quantize=cfg["algorithm"].get("replay_obs_quantize"),
             **hidden_kwargs,
         )
 
@@ -772,6 +1005,16 @@ class SAC:
             replay_buffer,
             num_actions,
             device=device,
+            estimator=estimator,
             **cfg["algorithm"],
             multi_gpu_cfg=cfg.get("multi_gpu"),
         )
+
+
+def _to_float(state: HiddenState) -> HiddenState:
+    """Return a recurrent state (a tensor, or an LSTM's ``(h, c)``) in fp32."""
+    if state is None:
+        return None
+    if isinstance(state, tuple):
+        return tuple(x.float() for x in state)  # type: ignore[return-value]
+    return state.float()

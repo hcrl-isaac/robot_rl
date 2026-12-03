@@ -640,11 +640,10 @@ class PPO:
             mean_residual_loss /= num_updates
 
         # Construct the loss dictionary
-        # Slash-prefixed keys are logged under that scalar group as-is (Train/...); bare keys go under Loss/.
         loss_dict = {
-            "value": mean_value_loss,
-            "surrogate": mean_surrogate_loss,
-            "entropy": mean_entropy,
+            "Loss/value": mean_value_loss,
+            "Loss/surrogate": mean_surrogate_loss,
+            "Train/entropy": mean_entropy,
             "Train/log_prob": mean_log_prob,
             "Train/clip_fraction": mean_clip_fraction,
         }
@@ -653,13 +652,13 @@ class PPO:
         if kl_first_minibatch is not None:
             loss_dict["Train/kl_first_minibatch"] = kl_first_minibatch
         if self.rnd:
-            loss_dict["rnd"] = mean_rnd_loss
+            loss_dict["Loss/rnd"] = mean_rnd_loss
         if self.symmetry:
-            loss_dict["symmetry"] = mean_symmetry_loss
+            loss_dict["Loss/symmetry"] = mean_symmetry_loss
         if mean_encoder_l2_loss is not None:
-            loss_dict["encoder_l2"] = mean_encoder_l2_loss
+            loss_dict["Loss/encoder_l2"] = mean_encoder_l2_loss
         if mean_residual_loss is not None:
-            loss_dict["residual_reg"] = mean_residual_loss
+            loss_dict["Loss/residual_reg"] = mean_residual_loss
 
         # Train the style discriminators on this rollout's policy states before the storage is cleared
         if self.style is not None:
@@ -1011,7 +1010,7 @@ class PPO:
         if self.rnd:
             all_params = chain(all_params, self.rnd.parameters())
         all_params = list(all_params)
-        grads = [param.grad.view(-1) for param in all_params if param.grad is not None]
+        grads = [param.grad.reshape(-1) for param in all_params if param.grad is not None]
         all_grads = torch.cat(grads)
         # Average the gradients across all GPUs
         torch.distributed.all_reduce(all_grads, op=torch.distributed.ReduceOp.SUM)

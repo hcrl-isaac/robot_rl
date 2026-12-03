@@ -8,7 +8,10 @@
 import torch
 from tensordict import TensorDict
 
+import pytest
+
 from robot_rl.algorithms import SAC
+from robot_rl.storage import ReplayBuffer
 
 OBS_DIM, ACT_DIM, NUM_ENVS = 6, 3, 8
 IMG = (1, 8, 12)
@@ -31,6 +34,7 @@ class _DummyImageVecEnv:
                 "critic": torch.randn(self.num_envs, OBS_DIM),
                 "target": torch.randn(self.num_envs, 3),
                 "pixel": torch.cat([torch.rand(self.num_envs, 2), torch.ones(self.num_envs, 1)], dim=1),
+                "view": torch.cat([torch.randn(self.num_envs, 3), (torch.rand(self.num_envs, 1) < 0.5).float()], dim=1),
             },
             batch_size=self.num_envs,
         )
@@ -154,9 +158,9 @@ class TestRecurrentSAC:
         alg, env = _build()
         _collect(alg, env, 12)
         losses, diag = alg.update()
-        for key in ("critic_1", "critic_2", "actor", "alpha"):
+        for key in ("Loss/critic_1", "Loss/critic_2", "Loss/actor", "Loss/alpha"):
             assert torch.isfinite(torch.tensor(losses[key])), key
-        assert losses["critic_1"] > 0
+        assert losses["Loss/critic_1"] > 0
         for key in (
             "Recurrent/state_staleness",
             "Recurrent/init_carryover",
@@ -200,7 +204,7 @@ class TestRecurrentSAC:
         step_before = alg.update_step
         losses, _ = alg.update()
         assert alg.update_step == step_before
-        assert losses["critic_1"] == 0.0
+        assert losses["Loss/critic_1"] == 0.0
 
     def test_sequence_act_matches_stepwise_rollout(self) -> None:
         """Encoding a window in one call equals stepping the rollout RNN through it one step at a time."""
@@ -282,9 +286,41 @@ class TestRecurrentSAC:
         assert torch.all(k >= 1) and torch.all(k <= 5) and k.max() > 1
         assert torch.allclose(alg._bootstrap_discount(batch), alg.gamma**k)
         losses, diag = alg.update()
-        assert torch.isfinite(torch.tensor(losses["critic_1"])) and torch.isfinite(
+        assert torch.isfinite(torch.tensor(losses["Loss/critic_1"])) and torch.isfinite(
             torch.tensor(diag["Critic/q_target"])
         )
+
+    def test_nstep_bootstrap_state_is_the_last_steps_stored_state(self) -> None:
+        """An n-step sample bootstraps from the pre-step state stored at its n-th step, not its first."""
+        torch.manual_seed(0)
+        alg, env = _build(done_prob=0.0, obs_normalization=False, n_steps=3)
+        _collect(alg, env, 12)
+        buf = alg.replay_buffer
+        n = env.num_envs
+        batch = buf.sample_mini_batch()
+        assert batch.hidden is not None and batch.bootstrap_hidden is not None
+        obs_all = buf.observations["policy"][: len(buf)]
+        for i in range(8):
+            row = (obs_all == batch.bootstrap_observations["policy"][i]).all(dim=-1).nonzero()[0].item()
+            start = row - 2 * n
+            assert torch.allclose(batch.observations["policy"][i], obs_all[start])
+            assert torch.allclose(batch.hidden[:, i], buf.hidden[start, 0])
+            assert torch.allclose(batch.bootstrap_hidden[:, i], buf.hidden[row, 0])
+            with torch.no_grad():
+                h_next = alg.actor.step_state(
+                    batch.bootstrap_observations[i : i + 1], batch.bootstrap_hidden[:, i : i + 1]
+                )
+            if row + n < len(buf):
+                assert torch.allclose(h_next[:, 0], buf.hidden[row + n, 0], atol=1e-6)
+
+    def test_episode_start_windows_begin_at_resets(self) -> None:
+        """Episode-start windows open on a step whose predecessor was a done, so they start from a zero state."""
+        torch.manual_seed(0)
+        alg, env = _build(done_prob=0.2)
+        _collect(alg, env, 24)
+        batch = alg.replay_buffer.sample_sequences(alg.seq_len, 0, alg.device, episode_start=True)
+        assert batch is not None
+        assert torch.all(batch.init_hidden == 0)
 
     def test_aux_head_trains_on_privileged_target(self) -> None:
         """With an aux group the actor grows a head sized to it and the update reports its loss."""
@@ -293,7 +329,7 @@ class TestRecurrentSAC:
         assert alg.actor.aux_head is not None and alg.actor.aux_head.out_features == 3
         _collect(alg, env, 12)
         _, diag = alg.update()
-        assert "Actor/aux_loss" in diag and diag["Actor/aux_loss"] > 0
+        assert "Loss/actor_aux" in diag and diag["Loss/actor_aux"] > 0
         assert torch.isfinite(torch.tensor(diag["Actor/aux_abs_err"]))
 
     def test_no_aux_head_by_default(self) -> None:
@@ -302,4 +338,172 @@ class TestRecurrentSAC:
         assert alg.actor.aux_head is None
         _collect(alg, env, 12)
         _, diag = alg.update()
-        assert "Actor/aux_loss" not in diag
+        assert "Loss/actor_aux" not in diag
+
+
+def _build_state_only(
+    done_prob: float = 0.1, obs_normalization: bool = True, aux_obs_group: str | None = None
+) -> tuple[SAC, _DummyImageVecEnv]:
+    """Build SAC with an RNNModel actor that reads only the 1D policy group."""
+    env = _DummyImageVecEnv(done_prob=done_prob)
+    cfg = _make_cfg(obs_normalization, aux_obs_group)
+    cfg["obs_groups"] = {"actor": ["policy"], "critic": ["critic"]}
+    cfg["actor"]["class_name"] = "RNNModel"
+    del cfg["actor"]["cnn_cfg"]
+    alg = SAC.construct_algorithm(env.get_observations(), env, cfg, device="cpu")
+    return alg, env
+
+
+class TestStateOnlyRecurrentSAC:
+    """A plain RNNModel actor over 1D observations, as for a state-based teacher with memory."""
+
+    def test_builds_a_recurrent_actor(self) -> None:
+        """The head reads the RNN state alone."""
+        alg, _ = _build_state_only()
+        assert alg.recurrent and alg.actor._get_latent_dim() == 16
+
+    def test_stored_state_is_self_consistent(self) -> None:
+        """Stored states chain across steps and zero on done, as with an image group."""
+        torch.manual_seed(0)
+        alg, env = _build_state_only(done_prob=0.5, obs_normalization=False)
+        dones = _collect(alg, env, 6)
+        buf, n = alg.replay_buffer, env.num_envs
+        for t in range(5):
+            row_t, row_next = t * n, (t + 1) * n
+            h_t = buf.hidden[row_t : row_t + n, 0].permute(1, 0, 2)
+            with torch.no_grad():
+                _, h_after = alg.actor.encode_sequence(buf.observations[row_t : row_t + n].unsqueeze(0), h_t)
+            h_stored_next = buf.hidden[row_next : row_next + n, 0].permute(1, 0, 2)
+            assert torch.allclose(h_after[:, ~dones[t]], h_stored_next[:, ~dones[t]], atol=1e-6)
+            if dones[t].any():
+                assert torch.all(h_stored_next[:, dones[t]] == 0)
+
+    def test_update_runs_and_is_finite(self) -> None:
+        """The windowed update runs every loss on a state-only recurrent actor."""
+        torch.manual_seed(0)
+        alg, env = _build_state_only()
+        _collect(alg, env, 12)
+        losses, _ = alg.update()
+        for key in ("Loss/critic_1", "Loss/critic_2", "Loss/actor", "Loss/alpha"):
+            assert torch.isfinite(torch.tensor(losses[key])), key
+
+    def test_aux_head_estimates_a_privileged_target(self) -> None:
+        """An aux group gives the RNNModel actor a head on its recurrent state and the update trains it."""
+        torch.manual_seed(0)
+        alg, env = _build_state_only(aux_obs_group="target")
+        assert alg.actor.aux_head is not None and alg.actor.aux_head.in_features == 16
+        assert alg.actor.aux_head.out_features == 3
+        _collect(alg, env, 12)
+        _, diag = alg.update()
+        assert "Loss/actor_aux" in diag and diag["Loss/actor_aux"] > 0
+
+
+def _build_with_estimator(image_actor: bool) -> tuple[SAC, _DummyImageVecEnv]:
+    """Build SAC with a separate supervised estimator of the ``target`` group."""
+    env = _DummyImageVecEnv()
+    cfg = _make_cfg()
+    if not image_actor:
+        cfg["obs_groups"] = {"actor": ["policy"], "critic": ["critic"]}
+        cfg["actor"] = {k: v for k, v in cfg["actor"].items() if k != "cnn_cfg"} | {"class_name": "RNNModel"}
+    cfg["algorithm"] |= {"estimator_obs_group": "target", "estimator_view_group": "view", "estimator_hidden_dim": 8}
+    return SAC.construct_algorithm(env.get_observations(), env, cfg, device="cpu"), env
+
+
+class TestSequenceEstimator:
+    """The separate estimator trains on replay windows, logs split errors, and checkpoints."""
+
+    @pytest.mark.parametrize("image_actor", [False, True])
+    def test_estimator_trains_and_logs_split_error(self, image_actor: bool) -> None:
+        """It reads only the actor's vector groups, steps its own optimizer, and logs masked and visible error."""
+        torch.manual_seed(0)
+        alg, env = _build_with_estimator(image_actor)
+        assert alg.estimator is not None and alg.estimator.readout.out_features == 3
+        assert alg.estimator.norm.normalized_shape == (OBS_DIM,)
+        assert getattr(alg.actor, "aux_head", None) is None
+        before = [p.detach().clone() for p in alg.estimator.parameters()]
+        _collect(alg, env, 12)
+        _, diag = alg.update()
+        for key in ("Loss/estimator", "Estimator/abs_err", "Estimator/abs_err_mean_guess", "Estimator/masked_frac"):
+            assert key in diag and torch.isfinite(torch.tensor(diag[key])), key
+        assert "Estimator/abs_err_masked" in diag and "Estimator/abs_err_visible" in diag
+        assert any(not torch.equal(b, p) for b, p in zip(before, alg.estimator.parameters(), strict=True))
+
+    def test_estimator_round_trips_through_a_checkpoint(self) -> None:
+        """Its weights save with the algorithm and load back."""
+        torch.manual_seed(0)
+        alg, env = _build_with_estimator(image_actor=False)
+        _collect(alg, env, 12)
+        alg.update()
+        saved = alg.save()
+        assert "estimator_state_dict" in saved
+        other, _ = _build_with_estimator(image_actor=False)
+        other.load(saved)
+        for a, b in zip(alg.estimator.parameters(), other.estimator.parameters(), strict=True):
+            assert torch.equal(a, b)
+
+
+class _TimeoutImageVecEnv(_DummyImageVecEnv):
+    """Half of the dones are timeouts, with a true next observation the buffer stores in place of the reset one."""
+
+    def step(self, actions: torch.Tensor) -> tuple:
+        next_obs, rewards, dones, extras = super().step(actions)
+        extras = {"time_outs": dones & (torch.rand(self.num_envs) < 0.5), "time_outs_obs": self._obs()}
+        return next_obs, rewards, dones, extras
+
+
+def _old_reads(buffer: ReplayBuffer) -> None:
+    """Make ``buffer`` read every group of every batch, dequantizing out of place, as before reads were trimmed."""
+    import types
+
+    sample_mini_batch, sample_sequences = buffer.sample_mini_batch, buffer.sample_sequences
+
+    def _read(
+        self: ReplayBuffer, observations: TensorDict, idx: torch.Tensor, device: str | None, groups: object = None
+    ) -> TensorDict:
+        out = observations[idx].to(device)
+        for key, dtype in self._obs_dtypes.items():
+            if key in self._quantize:
+                low, high = self._quantize[key]
+                out[key] = out[key].to(dtype) * ((high - low) / 255.0) + low
+            elif out[key].dtype != dtype:
+                out[key] = out[key].to(dtype)
+        return out
+
+    buffer._read = types.MethodType(_read, buffer)
+    buffer.sample_mini_batch = lambda device=None, obs_groups=None: sample_mini_batch(device)
+    buffer.sample_sequences = lambda *a, next_observations=True, **k: sample_sequences(*a, **k)
+
+
+class TestTrimmedReads:
+    """Skipping the image groups an update never reads leaves every loss and parameter bit-identical."""
+
+    @pytest.mark.parametrize("n_steps", [1, 5])
+    @pytest.mark.parametrize("critic_sees_hidden", [False, True])
+    def test_update_matches_full_reads(self, n_steps: int, critic_sees_hidden: bool) -> None:
+        """Same seed and buffer: the trimmed and the full-read update agree exactly, over timeouts and resets."""
+        import copy
+
+        torch.manual_seed(0)
+        env = _TimeoutImageVecEnv(done_prob=0.3)
+        cfg = _make_cfg(n_steps=n_steps)
+        cfg["algorithm"] |= {"replay_obs_quantize": {"image": [0.0, 1.0]}, "critic_sees_hidden": critic_sees_hidden}
+        cfg["algorithm"] |= {"seq_len": 4, "burn_in": 2, "mini_batch_size": 16, "num_mini_batches": 3}
+        alg = SAC.construct_algorithm(env.get_observations(), env, cfg, device="cpu")
+        dones = _collect(alg, env, 16)
+        assert torch.stack(dones).any()
+        old = copy.deepcopy(alg)
+        _old_reads(old.replay_buffer)
+        torch.manual_seed(1)
+        losses, diag = alg.update()
+        torch.manual_seed(1)
+        old_losses, old_diag = old.update()
+        assert losses == old_losses
+        assert diag == old_diag
+        for a, b in zip(alg.save().values(), old.save().values(), strict=True):
+            if isinstance(a, torch.Tensor):
+                assert torch.equal(a, b)
+        for a, b in zip(alg.actor.parameters(), old.actor.parameters(), strict=True):
+            assert torch.equal(a, b)
+        for a, b in zip(alg.critic_parameters, old.critic_parameters, strict=True):
+            assert torch.equal(a, b)
+        assert torch.equal(alg.log_alpha, old.log_alpha)

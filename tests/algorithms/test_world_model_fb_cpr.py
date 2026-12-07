@@ -351,3 +351,28 @@ def test_split_fb_loss_keeps_imagined_states_out_of_backward() -> None:
     fb_kwargs["expansion_weight"] = 0.0
     for a, b in zip(one_step[0], _fb_grads(alg, batch, **fb_kwargs)[0], strict=True):
         torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4)
+
+
+def test_debiased_credit_subtracts_the_one_step_offset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each imagined state's credit loses the offset once, at its discount; no offset leaves the credit as it was."""
+    alg = _model_cfg_alg(mve_k=3, mve_critics=("forward",), mve_debias=True, value_loss_coef=0.0)
+    alg.update_step = alg.critic_model_start_update
+    win, batch = _normalized_batch(alg)
+    credits = []
+    for offset in (torch.zeros(Z_DIM), torch.arange(Z_DIM).float()):
+        monkeypatch.setattr(alg, "_backward_offset", lambda *_, o=offset: o)
+        torch.manual_seed(0)
+        credits.append(alg._model_critic_inputs(win, batch)[0]["credit_backward"])
+    torch.manual_seed(0)
+    weight = alg._critic_expansion(win.obs[1], batch).credit_weight
+    assert (weight <= alg.gamma + alg.gamma**2 + 1e-5).all() and weight.max() > 0
+    expected = weight * torch.arange(Z_DIM).float()
+    torch.testing.assert_close(credits[0] - credits[1], expected, rtol=1e-3, atol=1e-3)
+
+
+def test_backward_offset_vanishes_for_an_exact_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When the model returns the logged next state, there is nothing to subtract."""
+    alg = _model_cfg_alg(mve_k=3, mve_critics=("forward",), value_loss_coef=0.0)
+    win, batch = _normalized_batch(alg)
+    monkeypatch.setattr(alg.learner, "imagine", lambda *_, **__: type("R", (), {"obs": [win.obs[0], win.obs[1]]}))
+    torch.testing.assert_close(alg._backward_offset(win, batch), torch.zeros(Z_DIM), atol=1e-4, rtol=0)

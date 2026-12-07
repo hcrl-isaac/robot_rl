@@ -29,6 +29,12 @@ class CriticExpansion:
     credit: torch.Tensor
     """``sum_{i=1}^{k-1} gamma^i B(s_i)`` over the imagined states, detached, ``(B, z_dim)``."""
 
+    credit_weight: torch.Tensor
+    """Summed discount of the credit's states, ``(B, 1)``."""
+
+    backward_norm: torch.Tensor
+    """Mean norm of ``B`` at the imagined states."""
+
     disc_rewards: torch.Tensor
     """``sum_{i=1}^{k-1} gamma^i r_D(s_{i-1})``, ``(B, 1)``."""
 
@@ -68,6 +74,7 @@ class WorldModelFbCpr(FbCpr):
         mve_critics: tuple[str, ...] = ("disc", "aux"),
         mve_split_backward: bool = True,
         mve_weight: float = 1.0,
+        mve_debias: bool = False,
         mage_beta: float = 0.0,
         mage_q_beta: float | None = None,
         mage_batch_size: int | None = None,
@@ -95,6 +102,8 @@ class WorldModelFbCpr(FbCpr):
                 expansion is off by default, as the imagined credit grows F along directions real states miss.
             mve_split_backward: Fit only F to its k-step measure target; ``B`` keeps the one-step loss on real states.
             mve_weight: Share of the k-step target in F's target, the rest one-step (with ``mve_split_backward``).
+            mve_debias: Subtract from each imagined credit the batch-mean offset of ``B`` at one-step predictions of
+                the real transitions, which would otherwise add up over the discounted future.
             mage_beta: Weight of F's action-gradient (MAGE) loss through the world model (0 = off).
             mage_q_beta: Weight of the discriminator and aux critics' MAGE losses; None uses ``mage_beta``.
             mage_batch_size: Rows of the update's batch MAGE differentiates on; None uses all of them.
@@ -121,6 +130,7 @@ class WorldModelFbCpr(FbCpr):
             raise ValueError("mve_weight mixes F's targets only with mve_split_backward.")
         self.mve_split_backward = mve_split_backward
         self.mve_weight = mve_weight
+        self.mve_debias = mve_debias
         self.mage_beta = mage_beta
         self.mage_q_beta = mage_beta if mage_q_beta is None else mage_q_beta
         self.mage_batch_size = mage_batch_size
@@ -268,7 +278,10 @@ class WorldModelFbCpr(FbCpr):
         if self.mve_k > 1:
             exp = self._critic_expansion(win.obs[1], batch)
             if "forward" in self.mve_critics:
-                fb_kwargs.update(bootstrap_obs=exp.obs, bootstrap_gammas=exp.gammas, credit_backward=exp.credit)
+                offset = self._backward_offset(win, batch)
+                extras["mve_backward_offset"] = offset.norm() / exp.backward_norm
+                credit = exp.credit - exp.credit_weight * offset if self.mve_debias else exp.credit
+                fb_kwargs.update(bootstrap_obs=exp.obs, bootstrap_gammas=exp.gammas, credit_backward=credit)
                 fb_kwargs.update(split_backward=self.mve_split_backward, expansion_weight=self.mve_weight)
                 with torch.no_grad():
                     B = self.backward_map(batch.next_observations).float()
@@ -285,6 +298,22 @@ class WorldModelFbCpr(FbCpr):
             extras.update(self._mage_backward("forward", win, batch))
             extras["forward"] = torch.ones(())
         return fb_kwargs, disc_kwargs, aux_kwargs, extras
+
+    @torch.no_grad()
+    def _backward_offset(self, win: SequenceReplayBuffer.Window, batch: ReplayBuffer.Batch) -> torch.Tensor:
+        """Return the mean of ``B(f(s, a)) - B(s')`` over the batch's real transitions, ``(z_dim,)``.
+
+        Args:
+            win: The update's one-step replay windows (raw observations).
+            batch: The same transitions, normalized.
+        """
+        with torch.autocast(device_type=self.device, dtype=self.dtype):
+            goals = self.learner.start_goals(win.obs[0], 1)
+            step = self.learner.imagine(
+                lambda _: win.actions[0], win.obs[0], goals, self.learner.noise_bank(), horizon=1
+            )
+            predicted = self.backward_map(self._normalize(step.obs[1])).float()
+            return (predicted - self.backward_map(batch.next_observations).float()).mean(dim=0)
 
     @torch.no_grad()
     def _critic_expansion(self, next_raw: TensorDict, batch: ReplayBuffer.Batch) -> CriticExpansion:
@@ -321,6 +350,8 @@ class WorldModelFbCpr(FbCpr):
                 obs=norm[k - 1],
                 gammas=(self.gamma**k) * rollout.survival[k - 1].float()[:, None] * alive,
                 credit=credit,
+                credit_weight=reach.sum(dim=0)[:, None] * alive,
+                backward_norm=B_imag.norm(dim=-1).mean(),
                 disc_rewards=(weights * rollout.survival[:-1].float() * r_disc).sum(dim=0, keepdim=True).T * alive,
                 aux_rewards=(weights * rollout.survival[:-1].float() * r_aux).sum(dim=0, keepdim=True).T * alive,
             )

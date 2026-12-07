@@ -66,6 +66,8 @@ class WorldModelFbCpr(FbCpr):
         imagination_compile_mode: str | None = "max-autotune",
         mve_k: int = 1,
         mve_critics: tuple[str, ...] = ("disc", "aux"),
+        mve_split_backward: bool = True,
+        mve_weight: float = 1.0,
         mage_beta: float = 0.0,
         mage_q_beta: float | None = None,
         mage_batch_size: int | None = None,
@@ -91,6 +93,8 @@ class WorldModelFbCpr(FbCpr):
             mve_k: Steps of the critics' targets: the real next state plus ``k - 1`` imagined ones (1 = FB-CPR's).
             mve_critics: Which critics take the k-step targets: ``"forward"`` (F and B), ``"disc"``, ``"aux"``; F's
                 expansion is off by default, as the imagined credit grows F along directions real states miss.
+            mve_split_backward: Fit only F to its k-step measure target; ``B`` keeps the one-step loss on real states.
+            mve_weight: Share of the k-step target in F's target, the rest one-step (with ``mve_split_backward``).
             mage_beta: Weight of F's action-gradient (MAGE) loss through the world model (0 = off).
             mage_q_beta: Weight of the discriminator and aux critics' MAGE losses; None uses ``mage_beta``.
             mage_batch_size: Rows of the update's batch MAGE differentiates on; None uses all of them.
@@ -113,6 +117,10 @@ class WorldModelFbCpr(FbCpr):
             raise ValueError(f"mve_critics may name 'forward', 'disc' and 'aux', got {sorted(unknown)}.")
         self.mve_k = mve_k
         self.mve_critics = tuple(mve_critics)
+        if mve_weight != 1.0 and not mve_split_backward:
+            raise ValueError("mve_weight mixes F's targets only with mve_split_backward.")
+        self.mve_split_backward = mve_split_backward
+        self.mve_weight = mve_weight
         self.mage_beta = mage_beta
         self.mage_q_beta = mage_beta if mage_q_beta is None else mage_q_beta
         self.mage_batch_size = mage_batch_size
@@ -261,6 +269,11 @@ class WorldModelFbCpr(FbCpr):
             exp = self._critic_expansion(win.obs[1], batch)
             if "forward" in self.mve_critics:
                 fb_kwargs.update(bootstrap_obs=exp.obs, bootstrap_gammas=exp.gammas, credit_backward=exp.credit)
+                fb_kwargs.update(split_backward=self.mve_split_backward, expansion_weight=self.mve_weight)
+                with torch.no_grad():
+                    B = self.backward_map(batch.next_observations).float()
+                    eig = torch.linalg.eigvalsh(B.T @ B / B.shape[0]).clamp_min(0)
+                extras["mve_cov_eig_p1"] = torch.quantile(eig / eig.mean(), 0.01)
             if "disc" in self.mve_critics:
                 disc_kwargs.update(bootstrap_obs=exp.obs, bootstrap_gammas=exp.gammas, extra_rewards=exp.disc_rewards)
             if "aux" in self.mve_critics:

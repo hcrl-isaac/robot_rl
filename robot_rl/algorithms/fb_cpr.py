@@ -1052,6 +1052,51 @@ class FbCpr:
 
         return loss_dict, extras
 
+    def _split_fb_loss(
+        self,
+        batch: ReplayBuffer.Batch,
+        forward: torch.Tensor,
+        backward: torch.Tensor,
+        target_backward: torch.Tensor,
+        expanded_target: torch.Tensor,
+        credit: torch.Tensor | None,
+        weight: float,
+    ) -> torch.Tensor:
+        """FB loss whose F gradient follows an expanded target and whose ``B`` gradient is the one-step loss's.
+
+        The loss is bilinear in F and ``B``, so with the one-step target in both halves its gradients are FB's own.
+
+        Args:
+            batch: Normalized replay transitions.
+            forward: F at the transitions, ``(P, N, z_dim)``.
+            backward: ``B`` at the real next states, ``(N, z_dim)``.
+            target_backward: Target ``B`` at the real next states.
+            expanded_target: Discounted bootstrap of the expanded target, ``(N, N)``.
+            credit: Discounted ``B`` of the intermediate states, ``(N, z_dim)``.
+            weight: Share of the expanded target in F's target.
+
+        Returns:
+            The sum of the two halves.
+        """
+        with torch.no_grad():
+            actions = self.actor(
+                batch.next_observations, batch.context, stochastic_output=True, std_clip=self.clip_actor_std
+            )
+            next_Fs = self.target_forward_map(batch.next_observations, batch.context, actions)
+            next_M = compute_td_targets(torch.matmul(next_Fs, target_backward.T), self.forward_backward_pessimism)
+            one_step = batch.gammas * next_M
+            target = weight * expanded_target + (1 - weight) * one_step
+
+        def measure_loss(measure: torch.Tensor, bootstrap: torch.Tensor, extra: torch.Tensor | float) -> torch.Tensor:
+            diff = measure - bootstrap
+            off_diag = 0.5 * (diff * self._off_diag).pow(2).sum() / self._off_diag_sum
+            return off_diag - (torch.diagonal(diff, dim1=1, dim2=2) + extra).mean() * measure.shape[0]
+
+        extra = 0.0 if credit is None else weight * (forward * credit.detach()).sum(dim=-1)
+        forward_half = measure_loss(torch.matmul(forward, backward.detach().T), target, extra)
+        backward_half = measure_loss(torch.matmul(forward.detach(), backward.T), one_step, 0.0)
+        return forward_half + backward_half
+
     def _update_forward_backward(
         self,
         batch: ReplayBuffer.Batch,
@@ -1059,6 +1104,8 @@ class FbCpr:
         bootstrap_gammas: torch.Tensor | None = None,
         credit_backward: torch.Tensor | None = None,
         keep_grads: bool = False,
+        split_backward: bool = False,
+        expansion_weight: float = 1.0,
     ) -> tuple[dict[str, torch.Tensor], dict]:
         """Update F and B on the FB loss (and the orthonormality and value regularizers).
 
@@ -1071,10 +1118,13 @@ class FbCpr:
             bootstrap_gammas: Discount of the bootstrap, ``(B, 1)``; None is ``batch.gammas``.
             credit_backward: Extra discounted ``B`` credit added to each row's own successor term, ``(B, z_dim)``.
             keep_grads: Keep gradients already accumulated on F (an auxiliary loss's) instead of zeroing them.
+            split_backward: Fit only F to the expanded target; ``B`` keeps the one-step loss on real states.
+            expansion_weight: Share of the expanded target in F's target, the rest one-step (with ``split_backward``).
 
         Returns:
             The loss and extras dicts.
         """
+        split_backward = split_backward and bootstrap_obs is not None
         bootstrap_obs = batch.next_observations if bootstrap_obs is None else bootstrap_obs
         bootstrap_gammas = batch.gammas if bootstrap_gammas is None else bootstrap_gammas
         with torch.autocast(device_type=self.device, dtype=self.dtype):
@@ -1101,6 +1151,10 @@ class FbCpr:
                 own = own + (Fs * credit_backward).sum(dim=-1)
             fb_diag = -own.mean() * Ms.shape[0]
             fb_loss = fb_offdiag + fb_diag
+            if split_backward:
+                fb_loss = self._split_fb_loss(
+                    batch, Fs, B, target_B, bootstrap_gammas * target_M, credit_backward, expansion_weight
+                )
 
             # Orthonormality loss
             Cov = torch.matmul(B, B.T)

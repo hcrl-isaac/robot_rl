@@ -314,3 +314,40 @@ def test_replay_updates_skip_transitions_that_end_an_episode(monkeypatch: pytest
     monkeypatch.setattr(alg.learner.replay_buffer, "sample_transitions", recording)
     alg.update()
     assert calls == [True]
+
+
+def _fb_grads(alg: WorldModelFbCpr, batch: object, **kwargs: object) -> tuple[list, list]:
+    """Run one FB update on a copy and return F's and B's gradients."""
+    alg = copy.deepcopy(alg)
+    torch.manual_seed(0)
+    alg._update_forward_backward(copy.deepcopy(batch), **kwargs)
+    return [p.grad for p in alg.forward_map.parameters()], [p.grad for p in alg.backward_map.parameters()]
+
+
+def test_split_fb_loss_with_the_one_step_target_has_fbs_gradients() -> None:
+    """Splitting the bilinear loss changes nothing at k = 1."""
+    alg = _model_cfg_alg(value_loss_coef=0.0)
+    alg.clip_actor_std = 0.0  # both halves and the joint loss then bootstrap from the same next action
+    _, batch = _normalized_batch(alg)
+    joint = _fb_grads(alg, batch)
+    split = _fb_grads(
+        alg, batch, bootstrap_obs=batch.next_observations, bootstrap_gammas=batch.gammas, split_backward=True
+    )
+    for a, b in zip(joint[0] + joint[1], split[0] + split[1], strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4)
+
+
+def test_split_fb_loss_keeps_imagined_states_out_of_backward() -> None:
+    """The imagined bootstrap and credit move F's gradient and leave B's exactly the one-step one."""
+    alg = _model_cfg_alg(mve_k=3, mve_critics=("forward",), value_loss_coef=0.0)
+    alg.clip_actor_std = 0.0
+    alg.update_step = alg.critic_model_start_update
+    win, batch = _normalized_batch(alg)
+    fb_kwargs, _, _, _ = alg._model_critic_inputs(win, batch)
+    one_step, expanded = _fb_grads(alg, batch), _fb_grads(alg, batch, **fb_kwargs)
+    for a, b in zip(one_step[1], expanded[1], strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4)
+    assert any(not torch.allclose(a, b, rtol=1e-2) for a, b in zip(one_step[0], expanded[0], strict=True))
+    fb_kwargs["expansion_weight"] = 0.0
+    for a, b in zip(one_step[0], _fb_grads(alg, batch, **fb_kwargs)[0], strict=True):
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4)

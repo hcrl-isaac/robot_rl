@@ -256,7 +256,7 @@ class ReplayBuffer:
         if transition.dones is None or self.keep_terminal:
             valid_idxs = torch.arange(self.num_envs, device=self.device)
         else:
-            valid_idxs = torch.argwhere(~transition.dones.view(-1)).flatten()
+            valid_idxs = torch.argwhere(~transition.dones.view(-1).bool()).flatten()
         num_valid = len(valid_idxs)
         # Exit if no transitions are valid to store
         if num_valid == 0:

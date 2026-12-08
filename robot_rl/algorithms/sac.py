@@ -499,9 +499,8 @@ class SAC:
                     for i in range(r2.numel()):
                         _acc(f"Actor/aux_r2/{i}", r2[i])
                     if num_updates == 0:
-                        # how hard each term pulls the shared head input, to set the aux weight against the RL loss
-                        # the aux path is the plain head alone; the RL path runs through compiled modules, so its
-                        # share is read off the total in a hook on the real backward
+                        # how hard each loss pulls the shared latent, to set the aux weight; the RL path runs through
+                        # compiled modules, so its share is read off the total in a hook on the real backward
                         g_aux = torch.autograd.grad(self.aux_loss_weight * aux_loss, latent, retain_graph=True)[0]
                         _acc("Actor/grad_norm_latent_aux", g_aux.norm())
                         latent.register_hook(

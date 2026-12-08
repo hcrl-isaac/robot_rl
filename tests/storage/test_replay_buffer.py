@@ -8,6 +8,8 @@
 import torch
 from tensordict import TensorDict
 
+import pytest
+
 from robot_rl.storage.replay_buffer import ReplayBuffer
 
 OBS_DIM, ACT_DIM, Z_DIM = 5, 3, 4
@@ -223,3 +225,12 @@ def test_a_group_stored_in_half_precision_samples_back_in_its_own_dtype() -> Non
     rows = [int(torch.nonzero((history - h).abs().max(-1).values < 1e-2)[0]) for h in batch.observations["history"]]
     torch.testing.assert_close(batch.observations["history"], history[rows], atol=2e-3, rtol=1e-3)
     torch.testing.assert_close(batch.next_observations["history"], history[rows] + 1.0, atol=2e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8, torch.long])
+def test_drop_filter_accepts_every_dones_dtype(dtype: torch.dtype) -> None:
+    """Episode-ending transitions are dropped whatever the dtype of ``dones`` (env wrappers return integers)."""
+    obs = TensorDict({"policy": torch.zeros(6, OBS_DIM)}, batch_size=6)
+    buf = ReplayBuffer(6, 4, obs, [ACT_DIM], Z_DIM, batch_size=4, device="cpu")
+    buf.add_transitions(_make_transition(6, torch.tensor([0, 1, 0, 1, 0, 0]).to(dtype)))
+    assert len(buf) == 4

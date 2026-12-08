@@ -5,9 +5,10 @@
 
 """Characterization tests for the off-policy ReplayBuffer (locks FbCpr-facing behavior on CPU)."""
 
-import pytest
 import torch
 from tensordict import TensorDict
+
+import pytest
 
 from robot_rl.storage.replay_buffer import ReplayBuffer
 

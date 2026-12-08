@@ -130,8 +130,8 @@ def test_an_update_runs_and_logs_the_local_goal_residual(alg: InteractiveFbCpr) 
         alg.compute_gammas()
     before = [p.clone() for p in alg.actor.parameters()]
     loss_dict, extras = alg.update()
-    assert torch.isfinite(loss_dict["Actor_Loss/logo_local_loss"])
-    assert torch.isfinite(loss_dict["Actor_Loss/logo_goal_loss"])
+    assert torch.isfinite(loss_dict["Loss/actor_logo_local"])
+    assert torch.isfinite(loss_dict["Loss/actor_logo_goal"])
     assert "logo_goal_angle" in extras
     assert any(not torch.equal(a, b) for a, b in zip(before, alg.actor.parameters(), strict=True))
 

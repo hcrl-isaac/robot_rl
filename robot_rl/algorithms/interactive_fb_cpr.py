@@ -251,7 +251,7 @@ class InteractiveFbCpr(FbCpr):
         self._step_actor(actor_loss)
         loss_dict, extras = self._actor_logs(actor_loss, parts)
         with torch.no_grad():
-            loss_dict["Actor_Loss/logo_local_loss"] = local_loss.detach()
-            loss_dict["Actor_Loss/logo_goal_loss"] = goal_loss.detach()
+            loss_dict["Loss/actor_logo_local"] = local_loss.detach()
+            loss_dict["Loss/actor_logo_goal"] = goal_loss.detach()
             extras["logo_goal_angle"] = (sphere_log_map(z_anchor, z_goal).norm(dim=-1) / math.sqrt(self.z_dim)).mean()
         return loss_dict, extras

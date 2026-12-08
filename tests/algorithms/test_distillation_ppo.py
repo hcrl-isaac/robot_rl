@@ -38,7 +38,7 @@ class _DummyDistillVecEnv:
         return self._obs()
 
     def step(self, actions: torch.Tensor) -> tuple:
-        dones = torch.rand(self.num_envs) < self.done_prob
+        dones = (torch.rand(self.num_envs) < self.done_prob).long()
         extras = {"time_outs": torch.zeros(self.num_envs, dtype=torch.bool)}
         return self._obs(), torch.randn(self.num_envs), dones, extras
 

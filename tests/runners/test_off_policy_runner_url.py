@@ -40,8 +40,8 @@ class DummyUrlEnv:
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:  # noqa: D102
         obs = self.get_observations()
         rewards = torch.randn(self.num_envs)
-        dones = (torch.rand(self.num_envs) < 0.05).float()
-        return obs, rewards, dones, {"time_outs": torch.zeros(self.num_envs)}
+        dones = (torch.rand(self.num_envs) < 0.05).long()
+        return obs, rewards, dones, {"time_outs": torch.zeros(self.num_envs, dtype=torch.bool)}
 
     def set_expert_buffer(self, buffer: Any) -> None:  # noqa: D102
         self.expert_buffer = buffer

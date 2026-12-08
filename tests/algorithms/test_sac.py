@@ -34,7 +34,7 @@ class _DummyVecEnv:
         rewards = torch.randn(self.num_envs)
         terminated = torch.rand(self.num_envs) < 0.05
         timed_out = torch.rand(self.num_envs) < 0.05
-        dones = terminated | timed_out
+        dones = (terminated | timed_out).long()
         extras = {
             "time_outs": timed_out,
             "time_outs_obs": TensorDict({"policy": torch.randn(self.num_envs, self.obs_dim)}, batch_size=self.num_envs),

@@ -45,11 +45,11 @@ class DummyEnv(VecEnv):
 
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:  # noqa: D102
         self.episode_length_buf += 1
-        dones = (self.episode_length_buf >= self.max_episode_length).float()
+        dones = (self.episode_length_buf >= self.max_episode_length).long()
         self.episode_length_buf[dones.bool()] = 0
         obs = self.get_observations()
         rewards = torch.randn(self.num_envs, device=self.device)
-        extras = {"time_outs": torch.zeros(self.num_envs, device=self.device)}
+        extras = {"time_outs": torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)}
         return obs, rewards, dones, extras
 
     def apply(self, mode: str, env_ids: Sequence[int] | None = None) -> None:  # noqa: D102

@@ -34,7 +34,7 @@ class _DummyVecEnv:
         rewards = torch.randn(self.num_envs)
         terminated = torch.rand(self.num_envs) < 0.05
         timed_out = torch.rand(self.num_envs) < 0.05
-        dones = terminated | timed_out
+        dones = (terminated | timed_out).long()
         extras = {
             "time_outs": timed_out,
             "time_outs_obs": TensorDict({"policy": torch.randn(self.num_envs, self.obs_dim)}, batch_size=self.num_envs),
@@ -107,6 +107,17 @@ class TestSAC:
         assert alg.actor is not None and alg.critic_1 is not None and alg.critic_2 is not None
         assert alg.replay_buffer.keep_terminal is True
         assert alg.target_entropy == -1.0 * ACT_DIM
+
+    def test_backup_entropy_switch(self) -> None:
+        """The critic target charges alpha * logp by default and nothing with backup_entropy off; both update."""
+        alg, _ = _build()
+        assert float(alg._backup_alpha()) == float(alg.log_alpha.exp())
+        off, off_env = _build(backup_entropy=False)
+        assert off._backup_alpha() == 0.0
+        _collect(off, off_env, steps=8)
+        losses = off.update()
+        keys = ("Loss/critic_1", "Loss/critic_2", "Loss/actor", "Loss/alpha")
+        assert all(torch.isfinite(torch.tensor(losses[k])) for k in keys)
 
     def test_act_shape_and_bounds(self) -> None:
         """act() returns a bounded [num_envs, num_actions] action."""

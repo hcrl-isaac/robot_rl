@@ -121,7 +121,7 @@ class _TrackingEnv:
         self.history = torch.cat([self.history[:, 1:], self._frame()[:, None]], dim=1)
         if dones.any():
             self._reset(dones.nonzero(as_tuple=True)[0])
-        return self.get_observations(), rewards, dones.float(), {"time_outs": time_outs.float()}
+        return self.get_observations(), rewards, dones.long(), {"time_outs": time_outs}
 
     def apply(self, mode: str, env_ids: Sequence[int] | None = None) -> None:
         pass

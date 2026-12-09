@@ -38,12 +38,12 @@ class DummyEnv:
         self.episode_length_buf += 1
         timed_out = self.episode_length_buf >= self.max_episode_length
         terminated = torch.rand(self.num_envs, device=self.device) < 0.05
-        dones = (timed_out | terminated).float()
+        dones = (timed_out | terminated).long()
         self.episode_length_buf[dones.bool()] = 0
         obs = self.get_observations()
         rewards = torch.randn(self.num_envs, device=self.device)
         extras = {
-            "time_outs": timed_out.float(),
+            "time_outs": timed_out,
             "time_outs_obs": TensorDict(
                 {"policy": torch.randn(self.num_envs, OBS_DIM, device=self.device)}, batch_size=[self.num_envs]
             ),

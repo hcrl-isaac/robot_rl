@@ -11,8 +11,10 @@ from robot_rl.algorithms.clip_finetune import (
     ClipTargets,
     PlanResidual,
     Residual,
+    gae,
     imagine_tracking,
     plan_latent,
+    ppo_update,
     project,
     tracking_loss,
 )
@@ -106,3 +108,32 @@ def test_planning_raises_the_imagined_return(warm: bool, monkeypatch: pytest.Mon
 
     logs = plan_latent(alg, plan_policy, rows, frames, H, 20, 0.05, loss_fn)
     assert logs["return_after"] > logs["return_before"], logs
+
+
+def test_gae_matches_discounted_returns_at_lambda_one() -> None:
+    """With lambda 1 the returns are the discounted reward sums to the episode's end."""
+    rewards = torch.tensor([[1.0], [2.0], [3.0]])
+    _, returns = gae(rewards, torch.randn(3, 1), 0.5, 1.0)
+    torch.testing.assert_close(returns, torch.tensor([[1 + 0.5 * 2 + 0.25 * 3], [2 + 0.5 * 3], [3.0]]))
+
+
+def test_ppo_update_moves_the_mean_toward_rewarded_samples() -> None:
+    """Samples with positive advantage pull the residual's mean toward them."""
+    torch.manual_seed(0)
+    residual = Residual("latent_policy", 1, 2, 3, 1, hidden=16)
+    log_std = torch.nn.Parameter(torch.zeros(2))
+    value = torch.nn.Linear(6, 1)
+    obs, z = torch.randn(256, 3), torch.randn(256, 2)
+    dz = torch.randn(256, 2)
+    batch = {
+        "obs_n": obs,
+        "z_track": z,
+        "progress": torch.zeros(256, 1),
+        "dz": dz,
+        "log_prob": torch.distributions.Normal(0.0, 1.0).log_prob(dz).sum(-1),
+        "advantage": dz[:, 0],
+        "return": torch.zeros(256),
+    }
+    opt = torch.optim.Adam([*residual.parameters(), log_std, *value.parameters()], lr=1e-2)
+    ppo_update(residual, log_std, value, opt, batch)
+    assert residual.latent(obs, z, None)[:, 0].mean() > 0

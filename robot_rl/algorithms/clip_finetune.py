@@ -311,3 +311,64 @@ def tracking_loss(
         "residual_angle_deg": torch.rad2deg(torch.acos(cos.clamp(-1, 1))).mean().detach(),
     }
     return loss, logs
+
+
+def gae(rewards: torch.Tensor, values: torch.Tensor, gamma: float, lam: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return GAE advantages and returns of ``(T, B)`` decisions in one episode that ends after the last.
+
+    Args:
+        rewards: Reward each decision collected (discounted within its hold), ``(T, B)``.
+        values: Value estimates at each decision, ``(T, B)``.
+        gamma: Discount between decisions.
+        lam: GAE lambda.
+    """
+    adv = torch.zeros_like(rewards)
+    running = torch.zeros_like(rewards[0])
+    for t in reversed(range(rewards.shape[0])):
+        next_value = values[t + 1] if t + 1 < rewards.shape[0] else torch.zeros_like(values[t])
+        running = rewards[t] + gamma * next_value - values[t] + gamma * lam * running
+        adv[t] = running
+    return adv, adv + values
+
+
+def ppo_update(
+    residual: Residual,
+    log_std: torch.Tensor,
+    value: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    batch: dict[str, torch.Tensor],
+    epochs: int = 5,
+    minibatches: int = 4,
+    clip: float = 0.2,
+) -> dict[str, float]:
+    """Clipped PPO epochs on a Gaussian latent residual whose mean is ``residual``.
+
+    Args:
+        residual: The latent residual policy (the Gaussian's mean).
+        log_std: Per-dimension log standard deviation of ``dz``.
+        value: Maps ``cat(obs_n, z_track, progress)`` to the value.
+        optimizer: Over the residual, ``log_std`` and the value.
+        batch: Flat ``obs_n``, ``z_track``, ``progress``, ``dz``, ``log_prob``, ``advantage`` and ``return``.
+        epochs: Passes over the batch.
+        minibatches: Minibatches per pass.
+        clip: PPO ratio clip.
+    """
+    n = batch["dz"].shape[0]
+    adv = (batch["advantage"] - batch["advantage"].mean()) / (batch["advantage"].std() + 1e-8)
+    logs = {}
+    for _ in range(epochs):
+        for idx in torch.randperm(n, device=adv.device).chunk(minibatches):
+            mean = residual.latent(batch["obs_n"][idx], batch["z_track"][idx], idx)
+            dist = torch.distributions.Normal(mean, log_std.exp())
+            ratio = (dist.log_prob(batch["dz"][idx]).sum(-1) - batch["log_prob"][idx]).exp()
+            surrogate = torch.min(ratio * adv[idx], ratio.clamp(1 - clip, 1 + clip) * adv[idx])
+            v_in = torch.cat([batch["obs_n"][idx], batch["z_track"][idx], batch["progress"][idx]], dim=-1)
+            value_loss = (value(v_in).squeeze(-1) - batch["return"][idx]).pow(2).mean()
+            loss = -surrogate.mean() + 0.5 * value_loss
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_([p for g in optimizer.param_groups for p in g["params"]], 1.0)
+            optimizer.step()
+            logs = {"value_loss": value_loss.item(), "ratio_dev": (ratio - 1).abs().mean().item()}
+    logs["std"] = log_std.exp().mean().item()
+    return logs

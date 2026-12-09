@@ -1,0 +1,220 @@
+"""Fine-tune a world-model FB-CPR agent to track one motion clip by gradients through its frozen world model.
+
+The low-level actor ``pi_z`` stays frozen. The tracking latent ``z_track_t = B(clip frame t+1)`` is corrected by a
+residual, ``z_t = proj(z_track_t + dz_t)``, which starts at zero so the untrained residual reproduces zero-shot
+tracking. Two residual forms act in latent space (an open-loop sequence per frame, and a policy of the imagined
+state), and one acts on the actor's action, as the comparison to changing the actor itself.
+"""
+
+from __future__ import annotations
+
+import math
+import torch
+import torch.nn as nn
+from collections.abc import Callable
+from dataclasses import dataclass
+from tensordict import TensorDict
+from typing import Any
+
+RESIDUALS = ("open_loop", "latent_policy", "action_policy")
+REWARDS = ("features", "fb")
+
+
+def project(z: torch.Tensor) -> torch.Tensor:
+    """Project onto FB-CPR's latent sphere of radius ``sqrt(z_dim)``."""
+    return math.sqrt(z.shape[-1]) * nn.functional.normalize(z, dim=-1)
+
+
+def _zero_mlp(in_dim: int, out_dim: int, hidden: int) -> nn.Sequential:
+    net = nn.Sequential(nn.Linear(in_dim, hidden), nn.ELU(), nn.Linear(hidden, hidden), nn.ELU())
+    last = nn.Linear(hidden, out_dim)
+    nn.init.zeros_(last.weight)
+    nn.init.zeros_(last.bias)
+    return nn.Sequential(*net, last)
+
+
+class Residual(nn.Module):
+    """A zero-initialized correction to the tracking latent (latent kinds) or to the actor's action."""
+
+    def __init__(self, kind: str, frames: int, z_dim: int, obs_dim: int, action_dim: int, hidden: int = 256) -> None:
+        """Build the residual.
+
+        Args:
+            kind: One of :data:`RESIDUALS`.
+            frames: Clip frames a per-frame open-loop residual covers.
+            z_dim: Latent width.
+            obs_dim: Width of the actor's flattened normalized observation (the policies' input).
+            action_dim: Action width.
+            hidden: Hidden width of the residual policies.
+        """
+        super().__init__()
+        if kind not in RESIDUALS:
+            raise ValueError(f"residual '{kind}' is not one of {RESIDUALS}")
+        self.kind = kind
+        if kind == "open_loop":
+            self.dz = nn.Parameter(torch.zeros(frames, z_dim))
+        else:
+            out = z_dim if kind == "latent_policy" else action_dim
+            self.net = _zero_mlp(obs_dim + z_dim, out, hidden)
+
+    def latent(self, obs_n: torch.Tensor, z_track: torch.Tensor, frame: torch.Tensor) -> torch.Tensor:
+        """Return the latent residual ``dz`` (zero for the action residual)."""
+        if self.kind == "open_loop":
+            return self.dz[frame]
+        if self.kind == "latent_policy":
+            return self.net(torch.cat([obs_n, z_track], dim=-1))
+        return torch.zeros_like(z_track)
+
+    def action(self, obs_n: torch.Tensor, z_track: torch.Tensor) -> torch.Tensor | None:
+        """Return the action residual, or None for the latent kinds."""
+        return self.net(torch.cat([obs_n, z_track], dim=-1)) if self.kind == "action_policy" else None
+
+
+@dataclass
+class ClipTargets:
+    """A clip's per-frame targets, frame ``t`` indexing what step ``t`` aims for (clip frame ``t + 1``)."""
+
+    z_track: torch.Tensor
+    """Tracking latents ``B(frame t+1)``, ``(T, z_dim)``."""
+    reward_z: torch.Tensor
+    """``Sigma_B^-1 z_track``, FB's implicit reward weights per frame, ``(T, z_dim)``."""
+    joint_pos_rel: torch.Tensor
+    """Target joint positions relative to the default pose, ``(T, num_joints)``."""
+    root_height: torch.Tensor
+    """Target root height [m], ``(T,)``."""
+
+
+class ClipPolicy:
+    """The frozen actor driven by the residual-corrected tracking latent (also used to act in the simulator)."""
+
+    def __init__(self, alg: Any, residual: Residual, targets: ClipTargets, actor_group: str) -> None:
+        """Wrap a loaded FB-CPR algorithm.
+
+        Args:
+            alg: The loaded (world-model) FB-CPR algorithm.
+            residual: The residual being trained.
+            targets: The clip's targets.
+            actor_group: The observation group the actor reads.
+        """
+        self.alg, self.residual, self.targets, self.actor_group = alg, residual, targets, actor_group
+
+    def __call__(
+        self, raw: TensorDict, frame: torch.Tensor, normalize: Callable[[TensorDict], TensorDict]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the action and the latent residual at clip frame ``frame`` from raw observations."""
+        frame = frame.clamp(max=self.targets.z_track.shape[0] - 1)
+        norm = normalize(raw)
+        z_track = self.targets.z_track[frame]
+        obs_n = norm[self.actor_group]
+        dz = self.residual.latent(obs_n, z_track, frame)
+        z = project(z_track + dz)
+        action = self.alg.actor(norm, z)
+        da = self.residual.action(obs_n, z_track)
+        if da is not None:
+            action, dz = action + da, da
+        return action, dz
+
+
+def imagine_tracking(
+    alg: Any, policy: ClipPolicy, starts: TensorDict, frames: torch.Tensor, horizon: int
+) -> dict[str, torch.Tensor]:
+    """Roll the clip policy ``horizon`` steps through the frozen world model from logged rows.
+
+    Args:
+        alg: The loaded world-model FB-CPR algorithm.
+        policy: The clip policy.
+        starts: Raw logged rows, ``(B, ...)``, holding the world model's state group and the actor's groups.
+        frames: The clip frame each start row aims for next, ``(B,)``.
+        horizon: Imagined steps.
+
+    Returns:
+        Raw model states ``(H, B, state_dim)`` after each step, normalized observations at each step's end, the
+        residuals ``(H, B, .)``, the frames ``(H, B)``, and the last actions.
+    """
+    learner, wm = alg.learner, alg.world_model
+    state_raw, ctx_raw, _, _ = learner.wm_inputs(starts)
+    s, ctx_n, _ = wm.normalize(state_raw, ctx_raw, None)
+    goal_n = s.new_zeros(s.shape[0], 0)
+    groups = learner.imagined_obs.groups
+    noise = {g: s.new_zeros(s.shape[0], w) for g, w in learner.imagined_obs.noise_width.items()}
+    obs = starts.select(*groups)
+    states, norms, residuals, steps = [], [], [], []
+    for k in range(horizon):
+        f = frames + k
+        action, dz = policy(obs, f, alg._normalize)
+        s, _, _ = wm.step(s, action, ctx_n, goal_n)
+        obs_bar = wm.observe(s, ctx_n, goal_n) if learner.imagined_obs.reads_obs_head else None
+        raw_s = wm.denormalize_state(s)
+        obs = learner.imagined_obs.step(obs, raw_s, ctx_raw, obs_bar, action, None, noise)
+        states.append(raw_s)
+        norms.append(alg._normalize(obs))
+        residuals.append(dz)
+        steps.append(f)
+    return {
+        "states": torch.stack(states),
+        "norms": norms,
+        "residuals": torch.stack(residuals),
+        "frames": torch.stack(steps).clamp(max=policy.targets.z_track.shape[0] - 1),
+        "last_obs": obs,
+    }
+
+
+def tracking_loss(
+    alg: Any,
+    policy: ClipPolicy,
+    rollout: dict[str, torch.Tensor],
+    reward: str,
+    joint_slice: slice,
+    height_slice: slice,
+    height_weight: float,
+    residual_weight: float,
+    bootstrap: bool,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Return the negative imagined return plus the residual penalty, and the terms to log.
+
+    Args:
+        alg: The loaded algorithm.
+        policy: The clip policy.
+        rollout: From :func:`imagine_tracking`.
+        reward: ``features`` (joint and root-height error against the clip) or ``fb`` (``B(s')^T Sigma^-1 z``).
+        joint_slice: Joint positions (relative) inside the model state.
+        height_slice: Root height inside the model state.
+        height_weight: Weight of the root-height error against the joint error.
+        residual_weight: Weight of the trust-region penalty ``|dz|^2`` (or ``|da|^2``).
+        bootstrap: Add ``gamma^H F(s_H, a_H, z_H)^T z_H`` to the FB return.
+    """
+    t = policy.targets
+    frames, states = rollout["frames"], rollout["states"]
+    H = frames.shape[0]
+    joint_err = (states[..., joint_slice] - t.joint_pos_rel[frames]).norm(dim=-1)
+    height_err = (states[..., height_slice].squeeze(-1) - t.root_height[frames]).abs()
+    if reward == "features":
+        rewards = -(joint_err + height_weight * height_err)
+    elif reward == "fb":
+        b_next = torch.stack([alg.backward_map(n) for n in rollout["norms"]]).float()
+        rewards = (b_next * t.reward_z[frames]).sum(dim=-1)
+    else:
+        raise ValueError(f"reward '{reward}' is not one of {REWARDS}")
+    discounts = alg.gamma ** torch.arange(H, device=rewards.device, dtype=rewards.dtype)
+    ret = (discounts[:, None] * rewards).sum(dim=0)
+    if bootstrap and reward == "fb":
+        last = frames[-1] + 1
+        action, _ = policy(rollout["last_obs"], last, alg._normalize)
+        z_h = project(t.z_track[last.clamp(max=t.z_track.shape[0] - 1)])
+        q = (alg.forward_map(rollout["norms"][-1], z_h, action) * z_h).sum(-1)
+        ret = ret + alg.gamma**H * (q.mean(0) if q.dim() > 1 else q)
+    penalty = rollout["residuals"].pow(2).sum(-1).mean()
+    loss = -ret.mean() + residual_weight * penalty
+    z_track = t.z_track[frames]
+    if policy.residual.kind == "action_policy":
+        cos = torch.ones_like(z_track[..., 0])
+    else:
+        cos = nn.functional.cosine_similarity(project(z_track + rollout["residuals"]), z_track, dim=-1)
+    logs = {
+        "imagined_return": ret.mean().detach(),
+        "imagined_joint_error": joint_err.mean().detach(),
+        "imagined_height_error": height_err.mean().detach(),
+        "residual_norm": rollout["residuals"].norm(dim=-1).mean().detach(),
+        "residual_angle_deg": torch.rad2deg(torch.acos(cos.clamp(-1, 1))).mean().detach(),
+    }
+    return loss, logs

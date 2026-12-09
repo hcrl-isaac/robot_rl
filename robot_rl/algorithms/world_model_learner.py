@@ -105,11 +105,11 @@ class WorldModelLearner:
         self.horizon = imagination_horizon
         self.noise_bank_size = noise_bank_size
         self.optimizer = torch.optim.Adam(self.world_model.parameters(), lr=learning_rate)
-        self._compiled_window_losses = self._window_losses
+        self._compiled_roll_window = self._roll_window
 
     def compile(self, mode: str) -> None:
-        """Compile the fit's loss with ``torch.compile`` in the given mode."""
-        self._compiled_window_losses = torch.compile(self._window_losses, mode=mode)
+        """Compile the fit's rollout over logged windows with ``torch.compile`` in the given mode."""
+        self._compiled_roll_window = torch.compile(self._roll_window, mode=mode)
 
     """
     Logging.
@@ -164,11 +164,22 @@ class WorldModelLearner:
             obs = self.with_goals(win.obs, self.window_goals(win))
             state_raw, ctx_raw, goal_raw, obs_raw = self.wm_inputs(obs)
             state_n, ctx_n, goal_n = wm.normalize(state_raw, ctx_raw, goal_raw)  # (k+1, B, .)
-            target = wm.obs_normalizer(obs_raw) if wm.observation is not None else None
-            last_mask = win.next_valid.float()
-            state_loss, reward_loss, obs_loss, term_loss, last_error = self._compiled_window_losses(
-                state_n, ctx_n[0], goal_n, target, win.actions, win.rewards, win.terminated, last_mask
+            states, rewards, term_logits, observations = self._compiled_roll_window(
+                state_n[0], ctx_n[0], goal_n, win.actions
             )
+            mask = torch.ones_like(win.rewards)
+            mask[-1] = win.next_valid.float()
+            count = mask.sum(-1).clamp(min=1)
+            errors = ((states - state_n[1:]).pow(2).mean(-1) * mask).sum(-1) / count
+            state_loss = errors.sum()
+            reward_loss = obs_loss = term_loss = zero
+            if rewards is not None:
+                reward_loss = k * nn.functional.mse_loss(rewards, win.rewards)
+            if term_logits is not None:
+                term_loss = k * nn.functional.binary_cross_entropy_with_logits(term_logits, win.terminated)
+            if observations is not None:
+                obs_errors = (observations - wm.obs_normalizer(obs_raw[1:])).pow(2).mean(-1)
+                obs_loss = ((obs_errors * mask).sum(-1) / count).sum()
             loss = (
                 state_loss
                 + self.reward_loss_coef * reward_loss
@@ -183,7 +194,7 @@ class WorldModelLearner:
             sums["reward"] = sums["reward"] + reward_loss.detach() / k
             sums["obs"] = sums["obs"] + obs_loss.detach() / k
             sums["termination"] = sums["termination"] + term_loss.detach() / k
-            sums["k_step_error"] = sums["k_step_error"] + last_error.detach()
+            sums["k_step_error"] = sums["k_step_error"] + errors[-1].detach()
             done += 1
         if done == 0:
             return {"Train/world_model/skipped": torch.ones((), device=self.device)}
@@ -191,48 +202,33 @@ class WorldModelLearner:
         logs["Train/world_model/k_step_error"] = sums["k_step_error"] / done
         return logs
 
-    def _window_losses(
-        self,
-        state_n: torch.Tensor,
-        ctx_n: torch.Tensor,
-        goal_n: torch.Tensor,
-        obs_target: torch.Tensor | None,
-        actions: torch.Tensor,
-        rewards: torch.Tensor,
-        terminated: torch.Tensor,
-        last_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...]:
-        """Roll the model over logged windows of ``k`` steps and sum each head's loss over them.
+    def _roll_window(
+        self, state: torch.Tensor, ctx_n: torch.Tensor, goal_n: torch.Tensor, actions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Roll the model over logged actions from the first state of each window.
 
         Args:
-            state_n: Normalized states, ``(k + 1, B, state_dim)``.
+            state: Normalized first states, ``(B, state_dim)``.
             ctx_n: Normalized context of the window, ``(B, context_dim)``.
             goal_n: Normalized goals, ``(k + 1, B, goal_dim)``.
-            obs_target: Normalized observations ``(k + 1, B, obs_dim)``; None without an observation head.
             actions: Logged actions, ``(k, B, action_dim)``.
-            rewards: Logged rewards, ``(k, B)``.
-            terminated: Termination flags, ``(k, B)``.
-            last_mask: 1 where the window's last state is valid, ``(B,)``.
 
         Returns:
-            The state, reward, observation and termination losses, and the last step's state error.
+            Each step's predicted next state, reward, termination logit and normalized observation, ``(k, B, ...)``;
+            None for a head the model lacks.
         """
-        wm, s, k = self.world_model, state_n[0], actions.shape[0]
-        state_loss = reward_loss = obs_loss = term_loss = err = state_n.new_zeros(())
-        for j in range(k):
-            s, reward, term_logit = wm.step(s, actions[j], ctx_n, goal_n[j])
-            mask = last_mask if j == k - 1 else torch.ones_like(last_mask)
-            err = (s - state_n[j + 1]).pow(2).mean(-1)
-            state_loss = state_loss + (err * mask).sum() / mask.sum().clamp(min=1)
-            if reward is not None:
-                reward_loss = reward_loss + nn.functional.mse_loss(reward, rewards[j])
-            if term_logit is not None:
-                term_loss = term_loss + nn.functional.binary_cross_entropy_with_logits(term_logit, terminated[j])
-            if obs_target is not None:
-                oerr = (wm.observe_normalized(s, ctx_n, goal_n[j + 1]) - obs_target[j + 1]).pow(2).mean(-1)
-                obs_loss = obs_loss + (oerr * mask).sum() / mask.sum().clamp(min=1)
-        last_error = (err * last_mask).sum() / last_mask.sum().clamp(min=1)
-        return state_loss, reward_loss, obs_loss, term_loss, last_error
+        wm, steps = self.world_model, []
+        for j in range(actions.shape[0]):
+            state, reward, term_logit = wm.step(state, actions[j], ctx_n, goal_n[j])
+            obs = wm.observe_normalized(state, ctx_n, goal_n[j + 1]) if wm.observation is not None else None
+            steps.append((state, reward, term_logit, obs))
+        states, rewards, term_logits, observations = zip(*steps, strict=True)
+        return (
+            torch.stack(states),
+            torch.stack(rewards) if wm.reward is not None else None,
+            torch.stack(term_logits) if wm.termination is not None else None,
+            torch.stack(observations) if wm.observation is not None else None,
+        )
 
     """
     Imagination.

@@ -82,6 +82,8 @@ class ClipTargets:
     """Target joint positions relative to the default pose, ``(T, num_joints)``."""
     root_height: torch.Tensor
     """Target root height [m], ``(T,)``."""
+    z_tail: torch.Tensor | None = None
+    """Projected discounted mean of the tracking latents from frame ``t`` on, the terminal value's task, ``(T, z_dim)``."""
 
 
 class ClipPolicy:
@@ -258,6 +260,7 @@ def tracking_loss(
     residual_weight: float,
     bootstrap: bool,
     reward_scale: float = 1.0,
+    terminal_scale: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Return the negative imagined return plus the residual penalty, and the terms to log.
 
@@ -272,6 +275,7 @@ def tracking_loss(
         residual_weight: Weight of the trust-region penalty ``|dz|^2`` (or ``|da|^2``).
         bootstrap: Add ``gamma^H F(s_H, a_H, z_H)^T z_H`` to the FB return.
         reward_scale: Factor on every reward (and the bootstrap), so rewards of any scale meet the same penalty.
+        terminal_scale: Weight of the handoff value ``F(s_H, pi(s_H, z), z)^T z`` at ``z = z_tail``; 0 adds none.
     """
     t = policy.targets
     frames, states = rollout["frames"], rollout["states"]
@@ -295,6 +299,11 @@ def tracking_loss(
         z_h = project(t.z_track[last.clamp(max=t.z_track.shape[0] - 1)])
         q = (alg.forward_map(rollout["norms"][-1], z_h, action) * z_h).sum(-1)
         ret = ret + reward_scale * alg.gamma**H * (q.mean(0) if q.dim() > 1 else q)
+    if terminal_scale:
+        z_h = t.z_tail[(frames[-1] + 1).clamp(max=t.z_tail.shape[0] - 1)]
+        norm_h = rollout["norms"][-1]
+        q = (alg.forward_map(norm_h, z_h, alg.actor(norm_h, z_h)) * z_h).sum(-1)
+        ret = ret + terminal_scale * alg.gamma**H * (q.mean(0) if q.dim() > 1 else q)
     penalty = rollout["residuals"].pow(2).sum(-1).mean()
     loss = -ret.mean() + residual_weight * penalty
     z_track = t.z_track[frames]
@@ -311,6 +320,14 @@ def tracking_loss(
         "residual_angle_deg": torch.rad2deg(torch.acos(cos.clamp(-1, 1))).mean().detach(),
     }
     return loss, logs
+
+
+def tail_latents(z_track: torch.Tensor, gamma: float, window: int) -> torch.Tensor:
+    """Return, per frame, the projected ``gamma``-discounted mean of the next ``window`` tracking latents."""
+    weights = gamma ** torch.arange(window, device=z_track.device, dtype=z_track.dtype)
+    padded = torch.cat([z_track, z_track[-1:].expand(window - 1, -1)])
+    tails = padded.unfold(0, window, 1)  # (T, z_dim, window)
+    return project((tails * weights).sum(-1))
 
 
 def gae(rewards: torch.Tensor, values: torch.Tensor, gamma: float, lam: float) -> tuple[torch.Tensor, torch.Tensor]:

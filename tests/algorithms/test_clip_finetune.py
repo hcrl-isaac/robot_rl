@@ -14,6 +14,7 @@ from robot_rl.algorithms.clip_finetune import (
     gae,
     imagine_tracking,
     plan_latent,
+    tail_latents,
     ppo_update,
     project,
     tracking_loss,
@@ -33,7 +34,7 @@ def _setup(kind: str, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, ...]:
     rows, _ = alg.learner.replay_buffer.sample_rows(32, device="cpu")
     z = project(torch.randn(STEPS, alg.z_dim))
     width = rows[alg.learner.spec.state_group].shape[-1]
-    targets = ClipTargets(z, z.clone(), torch.randn(STEPS, width - 1), torch.ones(STEPS))
+    targets = ClipTargets(z, z.clone(), torch.randn(STEPS, width - 1), torch.ones(STEPS), tail_latents(z, 0.9, 3))
     actor_group = next(g for g in alg.learner.imagined_obs.groups if g != alg.learner.spec.state_group)
     residual = Residual(kind, STEPS, alg.z_dim, rows[actor_group].shape[-1], env.num_actions)
     return alg, rows, targets, ClipPolicy(alg, residual, targets, actor_group), width
@@ -137,3 +138,33 @@ def test_ppo_update_moves_the_mean_toward_rewarded_samples() -> None:
     opt = torch.optim.Adam([*residual.parameters(), log_std, *value.parameters()], lr=1e-2)
     ppo_update(residual, log_std, value, opt, batch)
     assert residual.latent(obs, z, None)[:, 0].mean() > 0
+
+
+def test_tail_latents_of_one_frame_are_the_tracking_latents() -> None:
+    """A one-frame window returns each frame's own (projected) latent; the last frame repeats past the end."""
+    z = project(torch.randn(5, 4))
+    torch.testing.assert_close(tail_latents(z, 0.9, 1), z)
+    torch.testing.assert_close(tail_latents(z, 0.9, 3)[-1], z[-1])
+
+
+def test_terminal_value_enters_the_loss_and_planning_raises_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handoff value changes the loss, and planning still raises the imagined return with it."""
+    alg, rows, targets, _, width = _setup("latent_policy", monkeypatch)
+    torch.nn.init.normal_(alg.world_model.dynamics[-1].weight, std=0.1)
+    for net in (alg.actor, alg.backward_map, alg.forward_map, alg.world_model):
+        net.requires_grad_(False)
+    actor_group = next(g for g in alg.learner.imagined_obs.groups if g != alg.learner.spec.state_group)
+    policy = ClipPolicy(alg, PlanResidual(rows.batch_size[0], H, alg.z_dim), targets, actor_group, 2)
+    frames = 2 * torch.randint(0, (STEPS - H) // 2, (rows.batch_size[0],))
+
+    def loss_fn(rollout: dict, scale: float = 1.0) -> tuple:
+        return tracking_loss(
+            alg, policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.0, False, terminal_scale=scale
+        )
+
+    with torch.no_grad():
+        policy.residual.start.copy_(frames)
+        rollout = imagine_tracking(alg, policy, rows, frames, H)
+        assert loss_fn(rollout)[0] != loss_fn(rollout, 0.0)[0]
+    logs = plan_latent(alg, policy, rows, frames, H, 20, 0.05, loss_fn)
+    assert logs["return_after"] > logs["return_before"], logs

@@ -9,8 +9,10 @@ from robot_rl.algorithms.clip_finetune import (
     RESIDUALS,
     ClipPolicy,
     ClipTargets,
+    PlanResidual,
     Residual,
     imagine_tracking,
+    plan_latent,
     project,
     tracking_loss,
 )
@@ -77,3 +79,30 @@ def test_held_correction_changes_only_at_decision_frames(monkeypatch: pytest.Mon
     for f in (1, 2, 3):
         torch.testing.assert_close(dzs[f], dzs[0])
     torch.testing.assert_close(dzs[5], dzs[4])
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_planning_raises_the_imagined_return(warm: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A zero plan reproduces its base, and Adam steps on the plan raise the imagined return."""
+    alg, rows, targets, policy, width = _setup("latent_policy", monkeypatch)
+    torch.nn.init.normal_(alg.world_model.dynamics[-1].weight, std=0.1)
+    torch.nn.init.normal_(policy.residual.net[-1].weight, std=0.1)
+    for net in (alg.actor, alg.backward_map, alg.forward_map, alg.world_model, policy.residual):
+        net.requires_grad_(False)
+    base = policy.residual if warm else None
+    plan_policy = ClipPolicy(alg, PlanResidual(rows.batch_size[0], H, alg.z_dim, base), targets, policy.actor_group, 2)
+    frames = 2 * torch.randint(0, (STEPS - H) // 2, (rows.batch_size[0],))
+    plan_policy.residual.start.copy_(frames)
+    if warm:
+        policy.decision_every = 2
+        policy.reset()
+        expected = policy(rows, frames, alg._normalize)[0]
+    else:
+        expected = alg.actor(alg._normalize(rows), targets.z_track[frames])
+    torch.testing.assert_close(plan_policy(rows, frames, alg._normalize)[0], expected)
+
+    def loss_fn(rollout: dict) -> tuple:
+        return tracking_loss(alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.0, False)
+
+    logs = plan_latent(alg, plan_policy, rows, frames, H, 20, 0.05, loss_fn)
+    assert logs["return_after"] > logs["return_before"], logs

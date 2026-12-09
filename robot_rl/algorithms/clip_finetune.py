@@ -130,6 +130,78 @@ class ClipPolicy:
         return action, dz
 
 
+class PlanResidual(nn.Module):
+    """Per-env latent corrections over a planning window, optionally refining a trained residual policy."""
+
+    kind = "plan"
+
+    def __init__(self, batch: int, horizon: int, z_dim: int, base: Residual | None = None) -> None:
+        """Start every correction at zero.
+
+        Args:
+            batch: Envs planned for at once.
+            horizon: Planned steps; the window starts at :attr:`start`.
+            z_dim: Latent dimension.
+            base: A trained latent residual the plan is added to; None plans from ``z_track``.
+        """
+        super().__init__()
+        self.delta = nn.Parameter(torch.zeros(batch, horizon, z_dim))
+        self.base = base
+        self.register_buffer("start", torch.zeros(batch, dtype=torch.long))
+
+    def latent(self, obs_n: torch.Tensor, z_track: torch.Tensor, frame: torch.Tensor) -> torch.Tensor:
+        """Return the planned correction at clip frame ``frame``, plus the base residual's."""
+        step = (frame - self.start).clamp(0, self.delta.shape[1] - 1)
+        dz = self.delta[torch.arange(frame.shape[0], device=frame.device), step]
+        return dz if self.base is None else dz + self.base.latent(obs_n, z_track, frame)
+
+    def action(self, obs_n: torch.Tensor, z_track: torch.Tensor) -> None:
+        """Plans correct only the latent."""
+        return None
+
+
+def plan_latent(
+    alg: Any,
+    policy: ClipPolicy,
+    starts: TensorDict,
+    frames: torch.Tensor,
+    horizon: int,
+    steps: int,
+    lr: float,
+    loss_fn: Callable[[dict[str, torch.Tensor]], tuple[torch.Tensor, dict[str, torch.Tensor]]],
+) -> dict[str, float]:
+    """Optimize ``policy``'s :class:`PlanResidual` from zero by Adam through the frozen world model.
+
+    Args:
+        alg: The loaded world-model FB-CPR algorithm.
+        policy: A clip policy whose residual is a :class:`PlanResidual`.
+        starts: Raw current observations, ``(B, ...)``.
+        frames: The clip frame each env aims for next, ``(B,)``.
+        horizon: Imagined steps per rollout.
+        steps: Adam steps.
+        lr: Adam learning rate.
+        loss_fn: Maps a rollout to the loss and its logs (:func:`tracking_loss` with its settings bound).
+
+    Returns:
+        The imagined return before the first and after the last step.
+    """
+    plan = policy.residual
+    with torch.no_grad():
+        plan.delta.zero_()
+        plan.start.copy_(frames)
+    optimizer = torch.optim.Adam([plan.delta], lr=lr)
+    first = None
+    for _ in range(steps):
+        loss, logs = loss_fn(imagine_tracking(alg, policy, starts, frames, horizon))
+        first = float(logs["imagined_return"]) if first is None else first
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    with torch.no_grad():
+        _, logs = loss_fn(imagine_tracking(alg, policy, starts, frames, horizon))
+    return {"return_before": first, "return_after": float(logs["imagined_return"])}
+
+
 def imagine_tracking(
     alg: Any, policy: ClipPolicy, starts: TensorDict, frames: torch.Tensor, horizon: int
 ) -> dict[str, torch.Tensor]:

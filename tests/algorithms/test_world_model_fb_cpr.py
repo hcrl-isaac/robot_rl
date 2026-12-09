@@ -376,3 +376,21 @@ def test_backward_offset_vanishes_for_an_exact_model(monkeypatch: pytest.MonkeyP
     win, batch = _normalized_batch(alg)
     monkeypatch.setattr(alg.learner, "imagine", lambda *_, **__: type("R", (), {"obs": [win.obs[0], win.obs[1]]}))
     torch.testing.assert_close(alg._backward_offset(win, batch), torch.zeros(Z_DIM), atol=1e-4, rtol=0)
+
+
+def test_compiled_world_model_fit_matches_eager() -> None:
+    """Compiling the fit changes neither its losses nor the weights it produces."""
+    alg, _ = _build(0)
+    start, opt = copy.deepcopy(alg.world_model.state_dict()), copy.deepcopy(alg.learner.optimizer.state_dict())
+    results = []
+    for compiled in (False, True):
+        alg.world_model.load_state_dict(start)
+        alg.learner.optimizer.load_state_dict(copy.deepcopy(opt))
+        if compiled:
+            alg.learner.compile("default")
+        torch.manual_seed(0)
+        logs = alg.learner.fit(alg._reduce_and_clip_wm)
+        results.append((logs, copy.deepcopy(alg.world_model.state_dict())))
+    for eager, compiled in zip(*results, strict=True):
+        for key in eager:
+            torch.testing.assert_close(compiled[key], eager[key], rtol=1e-4, atol=1e-5)

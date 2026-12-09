@@ -155,6 +155,11 @@ class WorldModelFbCpr(FbCpr):
             if imagination_compile_mode is not None
             else self._imagined_loss
         )
+        self._compiled_one_step_loss = self._imagined_loss
+        compile_mode = kwargs.get("compile_mode", "reduce-overhead")
+        if compile_mode is not None:
+            self._compiled_one_step_loss = torch.compile(self._imagined_loss, mode=compile_mode)
+            learner.compile(compile_mode)
 
     """
     Collection.
@@ -525,7 +530,7 @@ class WorldModelFbCpr(FbCpr):
                 aux_scale = self.aux_reward_normalizer.S.sqrt().reciprocal().detach()
                 actor_loss, extras = self._compiled_imagined_loss(starts, z, reward_z, aux_scale, goals, bank, horizon)
             else:
-                actor_loss, extras = self._imagined_loss(starts, z, z, z.new_ones(1), None, {}, 0)
+                actor_loss, extras = self._compiled_one_step_loss(starts, z, z, z.new_ones(1), None, {}, 0)
 
         self.actor_optimizer.zero_grad()
         actor_loss.backward()

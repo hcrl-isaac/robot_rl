@@ -104,6 +104,7 @@ class ClipPolicy:
         self.alg, self.residual, self.targets, self.actor_group = alg, residual, targets, actor_group
         self.decision_every = decision_every
         self.held: torch.Tensor | None = None
+        self.last_z: torch.Tensor | None = None
 
     def reset(self) -> None:
         """Forget the held correction, so the next call computes one (start of a rollout)."""
@@ -125,6 +126,7 @@ class ClipPolicy:
                 dz = torch.where(decide, dz, self.held)
             self.held = dz
         z = project(z_track + dz)
+        self.last_z = z
         action = self.alg.actor(norm, z)
         da = self.residual.action(obs_n, z_track)
         if da is not None:
@@ -150,6 +152,8 @@ class PlanResidual(nn.Module):
         self.delta = nn.Parameter(torch.zeros(batch, horizon, z_dim))
         self.base = base
         self.register_buffer("start", torch.zeros(batch, dtype=torch.long))
+        self.register_buffer("prev_z", torch.zeros(batch, z_dim))
+        self.has_prev = False
 
     def latent(self, obs_n: torch.Tensor, z_track: torch.Tensor, frame: torch.Tensor) -> torch.Tensor:
         """Return the planned correction at clip frame ``frame``, plus the base residual's."""
@@ -160,6 +164,15 @@ class PlanResidual(nn.Module):
     def action(self, obs_n: torch.Tensor, z_track: torch.Tensor) -> None:
         """Plans correct only the latent."""
         return None
+
+
+def latent_change(policy: ClipPolicy, rollout: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Return the rollouts' mean ``sum_t |z_t - z_{t-1}|^2`` over applied latents, from the last applied one."""
+    plan = policy.residual
+    z = project(policy.targets.z_track[rollout["frames"]] + rollout["residuals"])  # (H, B, z)
+    if plan.has_prev:
+        z = torch.cat([plan.prev_z.unsqueeze(0), z])
+    return (z[1:] - z[:-1]).pow(2).sum(-1).sum(0).mean()
 
 
 def plan_objective(
@@ -193,8 +206,9 @@ def plan_latent(
     frames: torch.Tensor,
     steps: int,
     lr: float,
+    shift: bool = False,
 ) -> dict[str, float]:
-    """Optimize ``policy``'s :class:`PlanResidual` from zero by Adam through the frozen world model.
+    """Optimize ``policy``'s :class:`PlanResidual` by Adam through the frozen world model, from zero or shifted.
 
     Args:
         policy: A clip policy whose residual is a :class:`PlanResidual`.
@@ -203,13 +217,21 @@ def plan_latent(
         frames: The clip frame each env aims for next, ``(B,)``.
         steps: Adam steps.
         lr: Adam learning rate.
+        shift: Start from the previous plan moved forward by the elapsed steps, its last decision repeated.
 
     Returns:
         The imagined return before the first and after the last step.
     """
     plan = policy.residual
     with torch.no_grad():
-        plan.delta.zero_()
+        if shift:
+            horizon, k = plan.delta.shape[1], policy.decision_every
+            last = (horizon - 1) // k * k
+            elapsed = int((frames - plan.start)[0])
+            idx = (torch.arange(horizon, device=frames.device) + elapsed).clamp(max=last)
+            plan.delta.copy_(plan.delta[:, idx])
+        else:
+            plan.delta.zero_()
         plan.start.copy_(frames)
     optimizer = torch.optim.Adam([plan.delta], lr=lr)
     first = None

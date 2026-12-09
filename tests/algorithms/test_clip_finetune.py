@@ -13,6 +13,7 @@ from robot_rl.algorithms.clip_finetune import (
     Residual,
     gae,
     imagine_tracking,
+    latent_change,
     plan_latent,
     plan_objective,
     ppo_update,
@@ -196,3 +197,33 @@ def test_compiled_objective_matches_eager(monkeypatch: pytest.MonkeyPatch) -> No
         grads.append((loss.detach(), plan_policy.residual.delta.grad.clone()))
     torch.testing.assert_close(grads[1][0], grads[0][0], rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(grads[1][1], grads[0][1], rtol=1e-4, atol=1e-5)
+
+
+def test_shifted_plan_moves_decisions_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shifted replan starts from the last plan moved by the elapsed steps, its last decision repeated."""
+    alg, rows, targets, policy, _ = _setup("latent_policy", monkeypatch)
+    plan_policy = ClipPolicy(alg, PlanResidual(rows.batch_size[0], 8, alg.z_dim), targets, policy.actor_group, 2)
+    plan = plan_policy.residual
+    with torch.no_grad():
+        plan.delta.copy_(torch.arange(8.0).view(1, 8, 1).expand_as(plan.delta))
+    frames = torch.full((rows.batch_size[0],), 2)
+
+    def objective(starts: Any, f: torch.Tensor) -> tuple:
+        return plan.delta.sum() * 0.0, torch.zeros(())
+
+    plan_latent(plan_policy, objective, rows, frames, 0, 0.1, shift=True)
+    torch.testing.assert_close(plan.delta[0, :, 0], torch.tensor([2.0, 3, 4, 5, 6, 6, 6, 6]))
+    assert int(plan.start[0]) == 2
+
+
+def test_latent_change_counts_the_step_from_the_last_applied_latent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Holding the last applied latent costs nothing; starting away from it costs its squared distance."""
+    alg, rows, targets, policy, _ = _setup("latent_policy", monkeypatch)
+    plan_policy = ClipPolicy(alg, PlanResidual(rows.batch_size[0], H, alg.z_dim), targets, policy.actor_group, 2)
+    frames = torch.zeros(rows.batch_size[0], dtype=torch.long)
+    rollout = {"frames": frames.expand(H, -1), "residuals": torch.zeros(H, rows.batch_size[0], alg.z_dim)}
+    assert float(latent_change(plan_policy, rollout)) == 0.0
+    plan_policy.residual.prev_z.copy_(-targets.z_track[0].expand_as(plan_policy.residual.prev_z))
+    plan_policy.residual.has_prev = True
+    expected = (2 * targets.z_track[0]).pow(2).sum()
+    torch.testing.assert_close(latent_change(plan_policy, rollout), expected)

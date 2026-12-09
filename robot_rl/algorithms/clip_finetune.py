@@ -87,7 +87,9 @@ class ClipTargets:
 class ClipPolicy:
     """The frozen actor driven by the residual-corrected tracking latent (also used to act in the simulator)."""
 
-    def __init__(self, alg: Any, residual: Residual, targets: ClipTargets, actor_group: str) -> None:
+    def __init__(
+        self, alg: Any, residual: Residual, targets: ClipTargets, actor_group: str, decision_every: int = 1
+    ) -> None:
         """Wrap a loaded FB-CPR algorithm.
 
         Args:
@@ -95,8 +97,15 @@ class ClipPolicy:
             residual: The residual being trained.
             targets: The clip's targets.
             actor_group: The observation group the actor reads.
+            decision_every: Control steps a correction is held for, recomputed at frames divisible by it.
         """
         self.alg, self.residual, self.targets, self.actor_group = alg, residual, targets, actor_group
+        self.decision_every = decision_every
+        self.held: torch.Tensor | None = None
+
+    def reset(self) -> None:
+        """Forget the held correction, so the next call computes one (start of a rollout)."""
+        self.held = None
 
     def __call__(
         self, raw: TensorDict, frame: torch.Tensor, normalize: Callable[[TensorDict], TensorDict]
@@ -107,6 +116,12 @@ class ClipPolicy:
         z_track = self.targets.z_track[frame]
         obs_n = norm[self.actor_group]
         dz = self.residual.latent(obs_n, z_track, frame)
+        if self.residual.kind != "action_policy":
+            # only the correction is held; z_track keeps following the clip every step
+            if self.held is not None and self.decision_every > 1:
+                decide = (frame % self.decision_every == 0).unsqueeze(-1)
+                dz = torch.where(decide, dz, self.held)
+            self.held = dz
         z = project(z_track + dz)
         action = self.alg.actor(norm, z)
         da = self.residual.action(obs_n, z_track)
@@ -138,6 +153,7 @@ def imagine_tracking(
     groups = learner.imagined_obs.groups
     noise = {g: s.new_zeros(s.shape[0], w) for g, w in learner.imagined_obs.noise_width.items()}
     obs = starts.select(*groups)
+    policy.reset()
     states, norms, residuals, steps = [], [], [], []
     for k in range(horizon):
         f = frames + k

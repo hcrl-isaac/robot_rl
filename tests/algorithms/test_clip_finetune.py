@@ -64,3 +64,16 @@ def test_training_raises_the_imagined_return(kind: str, reward: str, monkeypatch
         opt.step()
         returns.append(float(logs["imagined_return"]))
     assert returns[-1] > returns[0], returns
+
+
+def test_held_correction_changes_only_at_decision_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With ``decision_every = 4`` the latent correction is recomputed at frames 0 and 4 and held in between."""
+    alg, rows, _, policy, _ = _setup("latent_policy", monkeypatch)
+    torch.nn.init.normal_(policy.residual.net[-1].weight, std=0.1)
+    policy.decision_every = 4
+    policy.reset()
+    one = rows[:1]
+    dzs = [policy(one, torch.tensor([f]), alg._normalize)[1] for f in range(6)]
+    for f in (1, 2, 3):
+        torch.testing.assert_close(dzs[f], dzs[0])
+    torch.testing.assert_close(dzs[5], dzs[4])

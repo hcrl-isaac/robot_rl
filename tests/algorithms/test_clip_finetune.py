@@ -14,6 +14,7 @@ from robot_rl.algorithms.clip_finetune import (
     gae,
     imagine_tracking,
     plan_latent,
+    plan_objective,
     ppo_update,
     project,
     tail_latents,
@@ -107,7 +108,7 @@ def test_planning_raises_the_imagined_return(warm: bool, monkeypatch: pytest.Mon
     def loss_fn(rollout: dict) -> tuple:
         return tracking_loss(alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.0, False)
 
-    logs = plan_latent(alg, plan_policy, rows, frames, H, 20, 0.05, loss_fn)
+    logs = plan_latent(plan_policy, plan_objective(alg, plan_policy, H, loss_fn), rows, frames, 20, 0.05)
     assert logs["return_after"] > logs["return_before"], logs
 
 
@@ -166,5 +167,32 @@ def test_terminal_value_enters_the_loss_and_planning_raises_it(monkeypatch: pyte
         policy.residual.start.copy_(frames)
         rollout = imagine_tracking(alg, policy, rows, frames, H)
         assert loss_fn(rollout)[0] != loss_fn(rollout, 0.0)[0]
-    logs = plan_latent(alg, policy, rows, frames, H, 20, 0.05, loss_fn)
+    logs = plan_latent(policy, plan_objective(alg, policy, H, loss_fn), rows, frames, 20, 0.05)
     assert logs["return_after"] > logs["return_before"], logs
+
+
+def test_compiled_objective_matches_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The compiled planning objective (one graph, no breaks) returns the eager loss and gradient."""
+    alg, rows, targets, policy, width = _setup("latent_policy", monkeypatch)
+    torch.nn.init.normal_(alg.world_model.dynamics[-1].weight, std=0.1)
+    for net in (alg.actor, alg.backward_map, alg.forward_map, alg.world_model):
+        net.requires_grad_(False)
+    plan_policy = ClipPolicy(alg, PlanResidual(rows.batch_size[0], H, alg.z_dim), targets, policy.actor_group, 2)
+    frames = 2 * torch.randint(0, (STEPS - H) // 2, (rows.batch_size[0],))
+    plan_policy.residual.start.copy_(frames)
+    torch.nn.init.normal_(plan_policy.residual.delta, std=0.1)
+
+    def loss_fn(rollout: dict) -> tuple:
+        return tracking_loss(
+            alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.01, False, terminal_scale=0.5
+        )
+
+    eager = plan_objective(alg, plan_policy, H, loss_fn)
+    grads = []
+    for objective in (eager, torch.compile(eager, fullgraph=True)):
+        plan_policy.residual.delta.grad = None
+        loss, _ = objective(rows, frames)
+        loss.backward()
+        grads.append((loss.detach(), plan_policy.residual.delta.grad.clone()))
+    torch.testing.assert_close(grads[1][0], grads[0][0], rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(grads[1][1], grads[0][1], rtol=1e-4, atol=1e-5)

@@ -162,27 +162,47 @@ class PlanResidual(nn.Module):
         return None
 
 
-def plan_latent(
+def plan_objective(
     alg: Any,
     policy: ClipPolicy,
-    starts: TensorDict,
-    frames: torch.Tensor,
     horizon: int,
-    steps: int,
-    lr: float,
     loss_fn: Callable[[dict[str, torch.Tensor]], tuple[torch.Tensor, dict[str, torch.Tensor]]],
-) -> dict[str, float]:
-    """Optimize ``policy``'s :class:`PlanResidual` from zero by Adam through the frozen world model.
+    compile_mode: str | None = None,
+) -> Callable[[TensorDict, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Return the planning objective ``(starts, frames) -> (loss, imagined return)``, compiled if a mode is given.
 
     Args:
         alg: The loaded world-model FB-CPR algorithm.
         policy: A clip policy whose residual is a :class:`PlanResidual`.
+        horizon: Imagined steps per rollout.
+        loss_fn: Maps a rollout to the loss and its logs (:func:`tracking_loss` with its settings bound).
+        compile_mode: ``torch.compile`` mode, e.g. ``reduce-overhead``; None runs eagerly.
+    """
+
+    def objective(starts: TensorDict, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        loss, logs = loss_fn(imagine_tracking(alg, policy, starts, frames, horizon))
+        return loss, logs["imagined_return"]
+
+    return objective if compile_mode is None else torch.compile(objective, mode=compile_mode)
+
+
+def plan_latent(
+    policy: ClipPolicy,
+    objective: Callable[[TensorDict, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    starts: TensorDict,
+    frames: torch.Tensor,
+    steps: int,
+    lr: float,
+) -> dict[str, float]:
+    """Optimize ``policy``'s :class:`PlanResidual` from zero by Adam through the frozen world model.
+
+    Args:
+        policy: A clip policy whose residual is a :class:`PlanResidual`.
+        objective: From :func:`plan_objective` for this policy.
         starts: Raw current observations, ``(B, ...)``.
         frames: The clip frame each env aims for next, ``(B,)``.
-        horizon: Imagined steps per rollout.
         steps: Adam steps.
         lr: Adam learning rate.
-        loss_fn: Maps a rollout to the loss and its logs (:func:`tracking_loss` with its settings bound).
 
     Returns:
         The imagined return before the first and after the last step.
@@ -194,14 +214,14 @@ def plan_latent(
     optimizer = torch.optim.Adam([plan.delta], lr=lr)
     first = None
     for _ in range(steps):
-        loss, logs = loss_fn(imagine_tracking(alg, policy, starts, frames, horizon))
-        first = float(logs["imagined_return"]) if first is None else first
+        loss, ret = objective(starts, frames)
+        first = float(ret) if first is None else first
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
     with torch.no_grad():
-        _, logs = loss_fn(imagine_tracking(alg, policy, starts, frames, horizon))
-    return {"return_before": first, "return_after": float(logs["imagined_return"])}
+        _, ret = objective(starts, frames)
+    return {"return_before": first, "return_after": float(ret)}
 
 
 def imagine_tracking(

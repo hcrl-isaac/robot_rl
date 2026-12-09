@@ -53,6 +53,7 @@ class MLPModel(nn.Module):
         input_dim_override: int | None = None,
         append_obs_groups: bool = False,
         memory_only: bool = False,
+        head_gate_group: str | None = None,
     ) -> None:
         """Initialize the MLP-based model.
 
@@ -81,6 +82,8 @@ class MLPModel(nn.Module):
             memory_only: When ``True``, skip building the MLP head and output distribution. Used when a
                 memory-bearing model (RNN/TXL) is constructed solely to provide a shared latent to downstream
                 heads -- :meth:`forward` then returns the memory module's latent directly.
+            head_gate_group: Observation group holding one flag per row. When set, the MLP's last layer is
+                doubled and each row is read out by the copy its flag (> 0.5) selects; the hidden layers stay shared.
         """
         super().__init__()
 
@@ -111,6 +114,8 @@ class MLPModel(nn.Module):
         else:
             self.obs_normalizer = torch.nn.Identity()
 
+        self.head_gate_group = head_gate_group
+        self.gated_head: nn.Module | None = None
         # Memory-only mode excludes the MLP and distribution (only uses latent)
         if memory_only:
             self.distribution = None
@@ -142,6 +147,10 @@ class MLPModel(nn.Module):
         if self.distribution is not None:
             self.distribution.init_mlp_weights(self.mlp)
 
+        # a second output layer for the rows the flag selects, starting from the same weights
+        if head_gate_group is not None:
+            self.gated_head = copy.deepcopy(self.mlp[-1])
+
     def forward(
         self,
         obs: TensorDict,
@@ -167,7 +176,7 @@ class MLPModel(nn.Module):
         if self.memory_only:
             return latent
         # MLP forward pass
-        mlp_output = self.mlp(latent)
+        mlp_output = self._mlp_forward(latent, obs)
         # If stochastic output is requested, update the distribution and sample from it, otherwise return MLP output
         if self.distribution is not None:
             if stochastic_output:
@@ -199,7 +208,7 @@ class MLPModel(nn.Module):
             latent = torch.cat([latent, obs_tensor], dim=-1)
         if args:
             latent = torch.cat([latent, *args], dim=-1)
-        mlp_output = self.mlp(latent)
+        mlp_output = self._mlp_forward(latent, obs, masks)
         if self.distribution is not None:
             if stochastic_output:
                 self.distribution.update(mlp_output)
@@ -208,6 +217,22 @@ class MLPModel(nn.Module):
         if self.last_activation is not None:
             mlp_output = self.last_activation(mlp_output)
         return mlp_output
+
+    def _mlp_forward(
+        self, latent: torch.Tensor, obs: TensorDict | None, masks: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Apply the MLP, reading each row out through the output layer its ``head_gate_group`` flag selects."""
+        if self.gated_head is None:
+            return self.mlp(latent)
+        if obs is None:
+            raise ValueError(f"A model gated on '{self.head_gate_group}' needs the observations to pick its head.")
+        flag = obs[self.head_gate_group]
+        if masks is not None:
+            flag = unpad_trajectories(flag, masks)
+        hidden = latent
+        for layer in list(self.mlp)[:-1]:
+            hidden = layer(hidden)
+        return torch.where(flag.reshape(*hidden.shape[:-1], 1) > 0.5, self.gated_head(hidden), self.mlp[-1](hidden))
 
     def get_latent(self, obs: TensorDict, *args: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Build the model latent by concatenating and normalizing selected observation groups and additional inputs."""
@@ -269,7 +294,7 @@ class MLPModel(nn.Module):
         (e.g. ``SquashedTanhGaussianDistribution``).
         """
         latent = self.get_latent(obs, *args)
-        mlp_output = self.mlp(latent)
+        mlp_output = self._mlp_forward(latent, obs)
         self.distribution.update(mlp_output)  # type: ignore
         return self.distribution.sample_and_log_prob(std_clip=std_clip)  # type: ignore
 
@@ -285,11 +310,18 @@ class MLPModel(nn.Module):
 
     def as_jit(self) -> nn.Module:
         """Return a version of the model compatible with Torch JIT export."""
+        self._require_single_head()
         return _TorchMLPModel(self)
 
     def as_onnx(self, verbose: bool) -> nn.Module:
         """Return a version of the model compatible with ONNX export."""
+        self._require_single_head()
         return _OnnxMLPModel(self, verbose)
+
+    def _require_single_head(self) -> None:
+        """Refuse to export a gated model: the exported input vector does not carry its gate flag."""
+        if self.gated_head is not None:
+            raise NotImplementedError(f"Exporting a model gated on '{self.head_gate_group}' is not supported.")
 
     def update_normalization(self, obs: TensorDict) -> None:
         """Update observation-normalization statistics from a batch of observations."""

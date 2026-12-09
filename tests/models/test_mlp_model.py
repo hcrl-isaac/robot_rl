@@ -273,3 +273,40 @@ class TestMLPModelExport:
             )
             loaded = onnx.load(f.name)
             onnx.checker.check_model(loaded)
+
+
+class TestHeadGate:
+    """Tests for the flag-selected output layer."""
+
+    def _gated(self) -> tuple[MLPModel, TensorDict]:
+        actor, obs = _make_mlp_model(stochastic=True, head_gate_group="flag")
+        obs["flag"] = torch.tensor([[0.0], [1.0], [0.0], [1.0]])
+        return actor, obs
+
+    def test_heads_start_equal(self) -> None:
+        """Both output layers start from the same weights, so the flag changes nothing before training."""
+        actor, obs = self._gated()
+        plain = actor(obs)
+        obs["flag"] = 1.0 - obs["flag"]
+        assert torch.allclose(actor(obs), plain)
+
+    def test_flag_selects_head(self) -> None:
+        """Rows read out through the head their flag selects, and only that head gets their gradient."""
+        actor, obs = self._gated()
+        with torch.no_grad():
+            actor.gated_head.bias.add_(1.0)  # type: ignore[union-attr]
+        out = actor(obs)
+        obs_zero = obs.clone()
+        obs_zero["flag"] = torch.zeros(NUM_ENVS, 1)
+        base = actor(obs_zero)
+        flagged = obs["flag"].squeeze(-1) > 0.5
+        assert torch.allclose(out[~flagged], base[~flagged])
+        assert torch.allclose(out[flagged], base[flagged] + 1.0)
+        actor(obs)[~flagged].sum().backward()
+        assert actor.gated_head.weight.grad.abs().sum() == 0  # type: ignore[union-attr]
+
+    def test_export_refused(self) -> None:
+        """An export has no flag input, so it is refused rather than silently dropping the second head."""
+        actor, _ = self._gated()
+        with pytest.raises(NotImplementedError):
+            actor.as_jit()

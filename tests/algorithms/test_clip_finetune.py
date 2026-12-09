@@ -14,9 +14,9 @@ from robot_rl.algorithms.clip_finetune import (
     gae,
     imagine_tracking,
     plan_latent,
-    tail_latents,
     ppo_update,
     project,
+    tail_latents,
     tracking_loss,
 )
 

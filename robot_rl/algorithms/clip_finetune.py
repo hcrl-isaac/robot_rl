@@ -83,7 +83,7 @@ class ClipTargets:
     root_height: torch.Tensor
     """Target root height [m], ``(T,)``."""
     z_tail: torch.Tensor | None = None
-    """Projected discounted mean of the tracking latents from frame ``t`` on, the terminal value's task, ``(T, z_dim)``."""
+    """Projected discounted mean of the tracking latents from frame ``t`` on (the handoff value's task), ``(T, z)``."""
 
 
 class ClipPolicy:

@@ -175,6 +175,7 @@ class PPO:
         # per-stream record of whether a gate ever opened in the current rollout; the rewards cannot say, since
         # the time-out bootstrap lands in every stream
         self.style_paid = [False] * (self.num_reward_streams - 1)
+        self.style_overruled = 0.0
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.adaptive_lr_once_per_iteration = adaptive_lr_once_per_iteration
@@ -287,7 +288,7 @@ class PPO:
             # obs is the next state, which for a done env is the new episode's spawn: it scores nothing here
             alive = (1.0 - dones.view(-1, 1).float()).to(self.device)
             style_rewards = self.style.compute_rewards(obs) * alive
-            for k, gate in enumerate(self.style.gate_masks(obs)):
+            for k, gate in enumerate(self.style.paid):
                 paid = alive.squeeze(-1) if gate is None else (gate & alive.squeeze(-1).bool())
                 self.style_paid[k] |= bool(paid.any())
             self.transition.rewards = torch.cat([self.transition.rewards.view(-1, 1), style_rewards], dim=-1)
@@ -354,7 +355,14 @@ class PPO:
             # a stream whose gate never opened standardizes to unit-variance value noise, so it would enter the
             # sum at full weight
             weights[1:] *= torch.tensor(self.style_paid, device=adv.device, dtype=adv.dtype)
-            st.advantages = (adv * weights).sum(dim=-1, keepdim=True)
+            task = adv[..., :1]
+            style = (adv[..., 1:] * weights[1:]).sum(dim=-1, keepdim=True)
+            if self.style.task_priority is not None:  # type: ignore[union-attr]
+                # a confident task advantage keeps its sign: style breaks ties, it does not overrule the task
+                overruled = (task.abs() > self.style.task_priority) & (task * style < 0)  # type: ignore[union-attr]
+                style = torch.where(overruled, torch.zeros_like(style), style)
+                self.style_overruled = overruled.float().mean().item()
+            st.advantages = task + style
         # Normalize the advantages if per minibatch normalization is not used
         elif not self.normalize_advantage_per_mini_batch:
             st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
@@ -613,6 +621,8 @@ class PPO:
             for k, name in enumerate(self.style.names):
                 loss_dict[f"Style/{name}_reward"] = self.storage.rewards[..., 1 + k].mean().item()
             loss_dict["Style/weight"] = self.style.weight
+            if self.style.task_priority is not None:
+                loss_dict["Style/overruled"] = self.style_overruled
 
         # Clear the storage
         self.storage.clear()

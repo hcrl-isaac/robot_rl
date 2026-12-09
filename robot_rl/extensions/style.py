@@ -41,6 +41,8 @@ class StyleDiscriminators(nn.Module):
         weight: float = 1.0,
         weight_schedule: dict | None = None,
         gate_threshold: float | None = None,
+        selection: str = "gates",
+        task_priority: float | None = None,
         reward_clip: float = 5.0,
         load_experts: bool = True,
         device: str = "cpu",
@@ -68,6 +70,10 @@ class StyleDiscriminators(nn.Module):
             weight_schedule: Optional schedule of ``weight`` over collection steps, as in the RND extension.
             gate_threshold: When set, a transition gets zero style reward unless at least one (normalized)
                 style reward exceeds it (interface states no expert claims are not penalized).
+            selection: Which expert pays a transition: ``"gates"`` every expert inside its ``gate_group``, or
+                ``"best"`` the one whose discriminator scores it highest (``gate_group`` is then ignored).
+            task_priority: When set, a transition's style advantage is dropped where the standardized task advantage
+                exceeds this magnitude and points the other way, so style decides only where the task is indifferent.
             reward_clip: Symmetric clip on the normalized style rewards.
             load_experts: Load the expert datasets (False for inference-only use; ``update`` then fails).
             device: Device.
@@ -101,6 +107,11 @@ class StyleDiscriminators(nn.Module):
         self.num_learning_epochs = num_learning_epochs
         self.batch_size = batch_size
         self.gate_threshold = gate_threshold
+        if selection not in ("gates", "best"):
+            raise ValueError(f"selection must be 'gates' or 'best', not {selection!r}")
+        self.selection = selection
+        self.task_priority = task_priority
+        self.paid: list[torch.Tensor | None] = [None] * len(experts)
         self.reward_clip = reward_clip
         self.state_normalization = state_normalization
         self.reward_normalization = reward_normalization
@@ -164,7 +175,9 @@ class StyleDiscriminators(nn.Module):
             self.state_normalizer.update(self.get_style_state(obs))  # type: ignore[operator]
 
     def gate_masks(self, obs: TensorDict) -> list[torch.Tensor | None]:
-        """Per-expert row mask of the transitions its stream pays on; ``None`` for an ungated expert."""
+        """Per-expert row mask from its ``gate_group``; ``None`` when ungated or when the best expert pays."""
+        if self.selection == "best":
+            return [None] * self.num_experts
         return [None if group is None else obs[group].reshape(-1) > 0.5 for group in self.gate_groups]
 
     def compute_rewards(self, obs: TensorDict) -> torch.Tensor:
@@ -183,7 +196,13 @@ class StyleDiscriminators(nn.Module):
             pairs = zip(self.discriminators, self.expert_columns, strict=True)
             scores = torch.cat([disc(state[:, cols]) for disc, cols in pairs], dim=-1)  # (E, K)
             scores = (1.0 - 0.25 * (scores - 1.0).square()).clamp_min(0.0)
-            gates = self.gate_masks(obs)
+            if self.selection == "best":
+                # the raw scores share the [0, 1] scale, so the expert that recognizes the transition best pays
+                best = scores >= scores.max(dim=-1, keepdim=True).values
+                gates: list[torch.Tensor | None] = [best[:, k] for k in range(self.num_experts)]
+            else:
+                gates = self.gate_masks(obs)
+            self.paid = gates
             columns = []
             for k, norm in enumerate(self.reward_normalizers):
                 column = scores[:, k : k + 1]

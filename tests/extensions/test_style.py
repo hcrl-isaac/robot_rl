@@ -607,3 +607,47 @@ class TestLoadDefaults:
         fresh, _ = _build_style_ppo(tmp_path)
         fresh.load(saved, load_cfg={"actor": True, "style": True}, strict=True)
         assert not self._diverged(trained, fresh)
+
+
+class TestArbitration:
+    """Tests for best-expert selection and the task advantage's priority over style."""
+
+    def test_best_expert_pays_alone(self, tmp_path: Path) -> None:
+        """With ``selection="best"`` each row pays only the expert that scores it highest, ignoring gate groups."""
+        experts = [
+            {"name": "a", "data_path": _write_expert(tmp_path / "ba.pt", 2.0), "gate_group": "flight"},
+            {"name": "b", "data_path": _write_expert(tmp_path / "bb.pt", -2.0)},
+        ]
+        style = StyleDiscriminators(
+            STYLE_DIM, {"style": ["style"]}, experts, hidden_dims=[32, 32], batch_size=64, selection="best"
+        )
+        style.train()
+        rewards = style.compute_rewards(_obs())
+        paid = torch.stack([m for m in style.paid if m is not None], dim=-1)
+        assert paid.shape == (NUM_ENVS, 2) and bool(paid.any(dim=-1).all())
+        assert (rewards[~paid] == 0).all()
+        assert style.gate_masks(_obs()) == [None, None]
+
+    def test_unknown_selection_raises(self, tmp_path: Path) -> None:
+        """A selection rule other than gates or best is refused."""
+        with pytest.raises(ValueError):
+            _make_style(tmp_path, selection="vote")
+
+    def test_task_priority_drops_conflicting_style(self, tmp_path: Path) -> None:
+        """Where a confident task advantage and the style advantage disagree in sign, only the task's counts."""
+        ppo, obs = _build_style_ppo(tmp_path)
+        ppo.style.task_priority = 0.5
+        ppo.train_mode()
+        for _ in range(NUM_STEPS):
+            ppo.act(obs)
+            ppo.process_env_step(_obs(), torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.uint8), {})
+        ppo.compute_returns(obs)
+        adv = ppo.storage.returns - ppo.storage.values
+        adv = (adv - adv.mean(dim=(0, 1), keepdim=True)) / (adv.std(dim=(0, 1), keepdim=True) + 1e-8)
+        weights = ppo.style.stream_weights * ppo.style.weight * torch.tensor(ppo.style_paid, dtype=adv.dtype)
+        task, style = adv[..., :1], (adv[..., 1:] * weights).sum(-1, keepdim=True)
+        overruled = (task.abs() > 0.5) & (task * style < 0)
+        expected = task + torch.where(overruled, 0.0, style)
+        assert torch.allclose(ppo.storage.advantages, expected, atol=1e-5)
+        assert torch.sign(ppo.storage.advantages[overruled]).eq(torch.sign(task[overruled])).all()
+        assert ppo.style_overruled == pytest.approx(overruled.float().mean().item())

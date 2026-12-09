@@ -174,3 +174,19 @@ def test_without_an_instruction_critic_the_aux_critic_keeps_the_whole_reward(tmp
         alg.aux_reward_normalizer.mean / (1 - alg.aux_reward_normalizer.tau), torch.tensor([1.5])
     )
     assert "instruction_critic_state_dict" not in alg.save()
+
+
+def test_eval_quaternion_helpers_read_xyzw() -> None:
+    """Root poses store (x, y, z, w): identity is upright with zero heading, a z turn changes only the heading."""
+    import math
+
+    from robot_rl.algorithms.fb_cpr import _up_axis, _yaw
+
+    identity = torch.tensor([0.0, 0.0, 0.0, 1.0])
+    assert torch.allclose(_up_axis(identity), torch.tensor([0.0, 0.0, 1.0]))
+    assert abs(float(_yaw(identity))) < 1e-6
+    quarter_turn = torch.tensor([0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)])
+    assert torch.allclose(_up_axis(quarter_turn), torch.tensor([0.0, 0.0, 1.0]), atol=1e-6)
+    assert abs(float(_yaw(quarter_turn)) - math.pi / 2) < 1e-6
+    pitched = torch.tensor([0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)])
+    assert abs(float(_up_axis(pitched)[2])) < 1e-6

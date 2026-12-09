@@ -126,7 +126,7 @@ def _instruction_alg(tmp_path: object, instruction: bool) -> tuple[FbCpr, Tensor
 
 
 def _fill_and_update(alg: FbCpr, obs: TensorDict, instruction_reward: float) -> tuple[dict, dict]:
-    no_dones = torch.zeros(_Env.num_envs, dtype=torch.bool)
+    no_dones = torch.zeros(_Env.num_envs, dtype=torch.long)
     # the runner collects under inference mode
     with torch.inference_mode():
         for _ in range(8):
@@ -135,9 +135,20 @@ def _fill_and_update(alg: FbCpr, obs: TensorDict, instruction_reward: float) -> 
             next_obs["policy"] = torch.randn(_Env.num_envs, 8)
             next_obs["instruction_reward"] = torch.full((_Env.num_envs, 1), instruction_reward)
             rewards = torch.full((_Env.num_envs,), 1.0 + instruction_reward)
-            alg.process_env_step(next_obs, rewards, no_dones, {"time_outs": no_dones})
+            alg.process_env_step(next_obs, rewards, no_dones, {"time_outs": no_dones.bool()})
         alg.compute_gammas()
     return alg.update()
+
+
+def test_episode_ending_steps_are_not_stored(tmp_path: object) -> None:
+    """A step that ends an env's episode stays out of replay, with the integer dones the env wrapper returns."""
+    alg, obs = _instruction_alg(tmp_path, instruction=False)
+    dones = torch.tensor([0, 1, 1, 0], dtype=torch.long)
+    time_outs = torch.tensor([False, True, False, False])
+    with torch.inference_mode():
+        alg.act(obs)
+        alg.process_env_step(obs.clone(), torch.zeros(_Env.num_envs), dones, {"time_outs": time_outs})
+    assert len(alg.replay_buffer) == 2
 
 
 def test_an_instruction_critic_learns_its_reward_and_the_aux_critic_the_rest(tmp_path: object) -> None:

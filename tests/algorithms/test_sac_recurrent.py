@@ -45,7 +45,7 @@ class _DummyImageVecEnv:
     def step(self, actions: torch.Tensor) -> tuple:
         next_obs = self._obs()
         rewards = torch.randn(self.num_envs)
-        dones = torch.rand(self.num_envs) < self.done_prob
+        dones = (torch.rand(self.num_envs) < self.done_prob).long()
         extras = {"time_outs": torch.zeros(self.num_envs, dtype=torch.bool), "time_outs_obs": None}
         return next_obs, rewards, dones, extras
 
@@ -147,7 +147,7 @@ class TestRecurrentSAC:
             with torch.no_grad():
                 _, h_after = alg.actor.encode_sequence(obs_t.unsqueeze(0), h_t)
             h_stored_next = buf.hidden[row_next : row_next + n, 0].permute(1, 0, 2)
-            done = dones[t]
+            done = dones[t].bool()
             assert torch.allclose(h_after[:, ~done], h_stored_next[:, ~done], atol=1e-6)
             if done.any():
                 assert torch.all(h_stored_next[:, done] == 0)
@@ -383,9 +383,9 @@ class TestStateOnlyRecurrentSAC:
             with torch.no_grad():
                 _, h_after = alg.actor.encode_sequence(buf.observations[row_t : row_t + n].unsqueeze(0), h_t)
             h_stored_next = buf.hidden[row_next : row_next + n, 0].permute(1, 0, 2)
-            assert torch.allclose(h_after[:, ~dones[t]], h_stored_next[:, ~dones[t]], atol=1e-6)
+            assert torch.allclose(h_after[:, ~dones[t].bool()], h_stored_next[:, ~dones[t].bool()], atol=1e-6)
             if dones[t].any():
-                assert torch.all(h_stored_next[:, dones[t]] == 0)
+                assert torch.all(h_stored_next[:, dones[t].bool()] == 0)
 
     def test_update_runs_and_is_finite(self) -> None:
         """The windowed update runs every loss on a state-only recurrent actor."""
@@ -456,7 +456,7 @@ class _TimeoutImageVecEnv(_DummyImageVecEnv):
 
     def step(self, actions: torch.Tensor) -> tuple:
         next_obs, rewards, dones, extras = super().step(actions)
-        extras = {"time_outs": dones & (torch.rand(self.num_envs) < 0.5), "time_outs_obs": self._obs()}
+        extras = {"time_outs": dones.bool() & (torch.rand(self.num_envs) < 0.5), "time_outs_obs": self._obs()}
         return next_obs, rewards, dones, extras
 
 

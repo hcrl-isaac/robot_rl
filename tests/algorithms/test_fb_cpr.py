@@ -190,3 +190,15 @@ def test_eval_quaternion_helpers_read_xyzw() -> None:
     assert abs(float(_yaw(quarter_turn)) - math.pi / 2) < 1e-6
     pitched = torch.tensor([0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)])
     assert abs(float(_up_axis(pitched)[2])) < 1e-6
+
+
+def test_mask_past_blanks_steps_beyond_a_motion() -> None:
+    """Steps past a motion's real frames read NaN, in per-step scalars and vectors alike."""
+    from robot_rl.algorithms.fb_cpr import _mask_past
+
+    scored = torch.tensor([2, 4])
+    past = torch.arange(4)[None] >= scored[:, None]
+    scalars = _mask_past(torch.ones(2, 4), past)
+    assert scalars[0, :2].eq(1).all() and scalars[0, 2:].isnan().all() and scalars[1].eq(1).all()
+    vectors = _mask_past(torch.ones(2, 4, 2), past)
+    assert vectors[0, 2:].isnan().all() and not vectors[0, :2].isnan().any()

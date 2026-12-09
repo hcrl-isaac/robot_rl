@@ -185,6 +185,7 @@ def tracking_loss(
     height_weight: float,
     residual_weight: float,
     bootstrap: bool,
+    reward_scale: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Return the negative imagined return plus the residual penalty, and the terms to log.
 
@@ -198,6 +199,7 @@ def tracking_loss(
         height_weight: Weight of the root-height error against the joint error.
         residual_weight: Weight of the trust-region penalty ``|dz|^2`` (or ``|da|^2``).
         bootstrap: Add ``gamma^H F(s_H, a_H, z_H)^T z_H`` to the FB return.
+        reward_scale: Factor on every reward (and the bootstrap), so rewards of any scale meet the same penalty.
     """
     t = policy.targets
     frames, states = rollout["frames"], rollout["states"]
@@ -211,6 +213,8 @@ def tracking_loss(
         rewards = (b_next * t.reward_z[frames]).sum(dim=-1)
     else:
         raise ValueError(f"reward '{reward}' is not one of {REWARDS}")
+    reward_std = rewards.detach().std()
+    rewards = reward_scale * rewards
     discounts = alg.gamma ** torch.arange(H, device=rewards.device, dtype=rewards.dtype)
     ret = (discounts[:, None] * rewards).sum(dim=0)
     if bootstrap and reward == "fb":
@@ -218,7 +222,7 @@ def tracking_loss(
         action, _ = policy(rollout["last_obs"], last, alg._normalize)
         z_h = project(t.z_track[last.clamp(max=t.z_track.shape[0] - 1)])
         q = (alg.forward_map(rollout["norms"][-1], z_h, action) * z_h).sum(-1)
-        ret = ret + alg.gamma**H * (q.mean(0) if q.dim() > 1 else q)
+        ret = ret + reward_scale * alg.gamma**H * (q.mean(0) if q.dim() > 1 else q)
     penalty = rollout["residuals"].pow(2).sum(-1).mean()
     loss = -ret.mean() + residual_weight * penalty
     z_track = t.z_track[frames]
@@ -228,6 +232,7 @@ def tracking_loss(
         cos = nn.functional.cosine_similarity(project(z_track + rollout["residuals"]), z_track, dim=-1)
     logs = {
         "imagined_return": ret.mean().detach(),
+        "reward_std": reward_std,
         "imagined_joint_error": joint_err.mean().detach(),
         "imagined_height_error": height_err.mean().detach(),
         "residual_norm": rollout["residuals"].norm(dim=-1).mean().detach(),

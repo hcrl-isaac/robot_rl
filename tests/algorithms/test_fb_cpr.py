@@ -174,3 +174,15 @@ def test_without_an_instruction_critic_the_aux_critic_keeps_the_whole_reward(tmp
         alg.aux_reward_normalizer.mean / (1 - alg.aux_reward_normalizer.tau), torch.tensor([1.5])
     )
     assert "instruction_critic_state_dict" not in alg.save()
+
+
+def test_mask_past_blanks_steps_beyond_a_motion() -> None:
+    """Steps past a motion's real frames read NaN, in per-step scalars and vectors alike."""
+    from robot_rl.algorithms.fb_cpr import _mask_past
+
+    scored = torch.tensor([2, 4])
+    past = torch.arange(4)[None] >= scored[:, None]
+    scalars = _mask_past(torch.ones(2, 4), past)
+    assert scalars[0, :2].eq(1).all() and scalars[0, 2:].isnan().all() and scalars[1].eq(1).all()
+    vectors = _mask_past(torch.ones(2, 4, 2), past)
+    assert vectors[0, 2:].isnan().all() and not vectors[0, :2].isnan().any()

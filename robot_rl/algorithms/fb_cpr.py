@@ -40,6 +40,19 @@ def _yaw(quat_wxyz: torch.Tensor) -> torch.Tensor:
     return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
+def _mask_past(values: torch.Tensor, past: torch.Tensor) -> torch.Tensor:
+    """``values`` with NaN at the steps ``past`` marks, beyond a motion's real frames.
+
+    Args:
+        values: Per-step values, ``(batch, steps, ...)``.
+        past: Steps to blank, ``(batch, steps)``.
+
+    Returns:
+        The masked values.
+    """
+    return values.masked_fill(past.view(*past.shape, *([1] * (values.dim() - 2))), float("nan"))
+
+
 def _wrap(angle: torch.Tensor) -> torch.Tensor:
     """Angles wrapped to (-pi, pi]."""
     return torch.atan2(torch.sin(angle), torch.cos(angle))
@@ -529,7 +542,8 @@ class FbCpr:
         """Track every expert motion from its first frame and score it; the expert buffer is not modified.
 
         Each motion is driven by ``z_t = B(obs_{t+1})`` with no termination guard, in a random env assignment
-        (per-env domain randomization is fixed), and results are returned in expert-buffer order.
+        (per-env domain randomization is fixed), and results are returned in expert-buffer order. A motion shorter than
+        the bucket is scored over its ``length`` frames only, with NaN per-step values past them.
 
         Args:
             env: Vectorized environment to replay the expert motions in.
@@ -609,7 +623,9 @@ class FbCpr:
                 if max_steps is not None and steps_done >= max_steps:
                     steps = t + 1
                     break
-            # actual step t is the pose after targeting frame t+1
+            # actual step t is the pose after targeting frame t+1; a short motion scores only its real frames
+            scored = (buffer.lengths[ids].to(self.device) - 1).clamp(1, steps)
+            past = torch.arange(steps, device=self.device)[None] >= scored[:, None]
             ref_qpos = ref["joint_position"][:, 1 : steps + 1]
             ref_root = ref["root_pose"][:, : steps + 1, :3]
             act_disp = root[:, :steps] - root_start[:, None]
@@ -622,11 +638,15 @@ class FbCpr:
             ref_up = _up_axis(ref["root_pose"][:, 1 : steps + 1, 3:7])
             cos = (up[:, :steps] * ref_up).sum(dim=-1).clamp(-1.0, 1.0)
             tilt_error[ids, :steps] = torch.acos(cos)
-            joint_error[ids] = (qpos[:, :steps] - ref_qpos).norm(dim=-1).mean(dim=-1)
-            emd[ids] = torch.stack([compute_emd(qpos[i, :steps], ref_qpos[i]) for i in range(batch)])
+            for per_step in (root_error, tilt_error, heading_error, root_drift):
+                per_step[ids, :steps] = _mask_past(per_step[ids, :steps], past)
+            step_error = (qpos[:, :steps] - ref_qpos).norm(dim=-1).masked_fill(past, 0.0)
+            joint_error[ids] = step_error.sum(dim=-1) / scored
+            n = scored.tolist()
+            emd[ids] = torch.stack([compute_emd(qpos[i, : n[i]], ref_qpos[i, : n[i]]) for i in range(batch)])
             if emd_joint_ids is not None:
                 sub = qpos[:, :steps, emd_joint_ids], ref_qpos[..., emd_joint_ids]
-                emd_subset[ids] = torch.stack([compute_emd(sub[0][i], sub[1][i]) for i in range(batch)])
+                emd_subset[ids] = torch.stack([compute_emd(sub[0][i, : n[i]], sub[1][i, : n[i]]) for i in range(batch)])
             if max_steps is not None and steps_done >= max_steps:
                 break
 

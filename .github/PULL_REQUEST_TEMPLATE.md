@@ -8,5 +8,5 @@
 
 ## Checklist
 
-- [ ] Ran the test suite locally (`pytest`). CI runs lint only.
+- [ ] Tests pass (`pytest`; CI runs them).
 - [ ] Added/updated tests covering this change.

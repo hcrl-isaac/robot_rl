@@ -138,7 +138,7 @@ def _frozen_plan(monkeypatch: pytest.MonkeyPatch, plan_kind: str) -> tuple[Any, 
 
 def test_best_of_n_never_lowers_the_imagined_return(monkeypatch: pytest.MonkeyPatch) -> None:
     """The zero correction is a candidate, so the chosen plan's return is at least zero-shot's in every env."""
-    alg, rows, frames, _, policy, objective = _frozen_plan(monkeypatch, "latent")
+    _, rows, frames, _, policy, objective = _frozen_plan(monkeypatch, "latent")
     logs = sample_latent(policy, objective, rows, frames, 8, 0.5)
     with torch.no_grad():
         _, chosen = objective(rows, frames)
@@ -294,7 +294,7 @@ def test_compiled_objective_is_reused_across_clips(monkeypatch: pytest.MonkeyPat
         torch.nn.init.normal_(plan_policy.residual.delta, std=0.1)
         weight = torch.tensor(scale)
 
-        def loss_fn(rollout: dict) -> tuple:
+        def loss_fn(rollout: dict, plan_policy: ClipPolicy = plan_policy, weight: torch.Tensor = weight) -> tuple:
             return tracking_loss(
                 alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.01, False, weight
             )

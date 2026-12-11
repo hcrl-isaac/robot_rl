@@ -7,6 +7,7 @@ import pytest
 
 from robot_rl.algorithms.clip_finetune import (
     RESIDUALS,
+    ActionPlan,
     ClipPolicy,
     ClipTargets,
     PlanResidual,
@@ -14,10 +15,12 @@ from robot_rl.algorithms.clip_finetune import (
     gae,
     imagine_tracking,
     latent_change,
+    plan_actions,
     plan_latent,
     plan_objective,
     ppo_update,
     project,
+    sample_latent,
     tail_latents,
     tracking_loss,
 )
@@ -110,6 +113,49 @@ def test_planning_raises_the_imagined_return(warm: bool, monkeypatch: pytest.Mon
         return tracking_loss(alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.0, False)
 
     logs = plan_latent(plan_policy, plan_objective(alg, plan_policy, H, loss_fn), rows, frames, 20, 0.05)
+    assert logs["return_after"] > logs["return_before"], logs
+
+
+def _frozen_plan(monkeypatch: pytest.MonkeyPatch, plan_kind: str) -> tuple[Any, ...]:
+    alg, rows, targets, policy, width = _setup("latent_policy", monkeypatch)
+    torch.nn.init.normal_(alg.world_model.dynamics[-1].weight, std=0.1)
+    for net in (alg.actor, alg.backward_map, alg.forward_map, alg.world_model):
+        net.requires_grad_(False)
+    batch = rows.batch_size[0]
+    zero = ClipPolicy(alg, PlanResidual(batch, H, alg.z_dim), targets, policy.actor_group, 2)
+    if plan_kind == "action":
+        plan = ActionPlan(batch, H, alg.actor(alg._normalize(rows), targets.z_track[:1].expand(batch, -1)).shape[-1])
+        plan_policy = ClipPolicy(alg, plan, targets, policy.actor_group, 2)
+    else:
+        plan_policy = zero
+    frames = 2 * torch.randint(0, (STEPS - H) // 2, (batch,))
+
+    def loss_fn(rollout: dict) -> tuple:
+        return tracking_loss(alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.0, False)
+
+    return alg, rows, frames, zero, plan_policy, plan_objective(alg, plan_policy, H, loss_fn)
+
+
+def test_best_of_n_never_lowers_the_imagined_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The zero correction is a candidate, so the chosen plan's return is at least zero-shot's in every env."""
+    alg, rows, frames, _, policy, objective = _frozen_plan(monkeypatch, "latent")
+    logs = sample_latent(policy, objective, rows, frames, 8, 0.5)
+    with torch.no_grad():
+        _, chosen = objective(rows, frames)
+        policy.residual.delta.zero_()
+        _, base = objective(rows, frames)
+    assert (chosen >= base - 1e-5).all()
+    assert logs["return_after"] > logs["return_before"], logs
+
+
+def test_action_plan_starts_at_the_policy_and_adam_raises_the_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With zero Adam steps the action plan replays zero-shot's imagined return; Adam steps raise it."""
+    alg, rows, frames, zero, policy, objective = _frozen_plan(monkeypatch, "action")
+    logs = plan_actions(alg, policy, zero, objective, rows, frames, 0, 0.05)
+    with torch.no_grad():
+        nominal = imagine_tracking(alg, zero, rows, frames, H)
+    torch.testing.assert_close(policy(rows, frames, alg._normalize)[0], nominal["actions"][0])
+    logs = plan_actions(alg, policy, zero, objective, rows, frames, 20, 0.05)
     assert logs["return_after"] > logs["return_before"], logs
 
 

@@ -117,6 +117,9 @@ class ClipPolicy:
         frame = frame.clamp(max=self.targets.z_track.shape[0] - 1)
         norm = normalize(raw)
         z_track = self.targets.z_track[frame]
+        if self.residual.kind == "action_plan":
+            self.last_z = project(z_track)
+            return self.residual.planned(frame), torch.zeros_like(z_track)
         obs_n = norm[self.actor_group]
         dz = self.residual.latent(obs_n, z_track, frame)
         if self.residual.kind != "action_policy":
@@ -166,6 +169,30 @@ class PlanResidual(nn.Module):
         return None
 
 
+class ActionPlan(nn.Module):
+    """Per-env open-loop action sequences over a planning window: the joint-space counterpart of the latent plan."""
+
+    kind = "action_plan"
+
+    def __init__(self, batch: int, horizon: int, action_dim: int) -> None:
+        """Hold ``horizon`` actions per env; the window starts at :attr:`start`.
+
+        Args:
+            batch: Envs planned for at once.
+            horizon: Planned steps.
+            action_dim: Action width.
+        """
+        super().__init__()
+        self.actions = nn.Parameter(torch.zeros(batch, horizon, action_dim))
+        self.register_buffer("start", torch.zeros(batch, dtype=torch.long))
+        self.has_prev = False
+
+    def planned(self, frame: torch.Tensor) -> torch.Tensor:
+        """Return each env's planned action at clip frame ``frame`` (the last one past the window)."""
+        step = (frame - self.start).clamp(0, self.actions.shape[1] - 1)
+        return self.actions[torch.arange(frame.shape[0], device=frame.device), step]
+
+
 def latent_change(policy: ClipPolicy, rollout: dict[str, torch.Tensor]) -> torch.Tensor:
     """Return the rollouts' mean ``sum_t |z_t - z_{t-1}|^2`` over applied latents, from the last applied one."""
     plan = policy.residual
@@ -194,7 +221,7 @@ def plan_objective(
 
     def objective(starts: TensorDict, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         loss, logs = loss_fn(imagine_tracking(alg, policy, starts, frames, horizon))
-        return loss, logs["imagined_return"]
+        return loss, logs["returns"]
 
     return objective if compile_mode is None else torch.compile(objective, mode=compile_mode)
 
@@ -233,17 +260,97 @@ def plan_latent(
         else:
             plan.delta.zero_()
         plan.start.copy_(frames)
-    optimizer = torch.optim.Adam([plan.delta], lr=lr)
+    return _adam(plan.delta, objective, starts, frames, steps, lr)
+
+
+def _adam(
+    param: torch.Tensor, objective: Callable, starts: TensorDict, frames: torch.Tensor, steps: int, lr: float
+) -> dict[str, float]:
+    optimizer = torch.optim.Adam([param], lr=lr)
     first = None
     for _ in range(steps):
         loss, ret = objective(starts, frames)
-        first = float(ret) if first is None else first
+        first = float(ret.mean()) if first is None else first
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
     with torch.no_grad():
         _, ret = objective(starts, frames)
-    return {"return_before": first, "return_after": float(ret)}
+    first = float(ret.mean()) if first is None else first
+    return {"return_before": first, "return_after": float(ret.mean())}
+
+
+def sample_latent(
+    policy: ClipPolicy,
+    objective: Callable[[TensorDict, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    starts: TensorDict,
+    frames: torch.Tensor,
+    samples: int,
+    sigma: float,
+) -> dict[str, float]:
+    """Set ``policy``'s :class:`PlanResidual` to the best of ``samples`` corrections per env, no gradients.
+
+    Candidate 0 is the zero correction; the rest are i.i.d. ``N(0, sigma^2)`` per step and latent dimension, and the
+    policy projects ``z_track + dz`` onto the sphere. Each candidate costs one batched rollout.
+
+    Args:
+        policy: A clip policy whose residual is a :class:`PlanResidual`.
+        objective: Returns the loss and the per-env imagined return ``(B,)``.
+        starts: Raw current observations, ``(B, ...)``.
+        frames: The clip frame each env aims for next, ``(B,)``.
+        samples: Candidates per env, the zero correction included.
+        sigma: Per-element std of the sampled corrections.
+
+    Returns:
+        The imagined return of the zero correction and of the chosen one.
+    """
+    plan = policy.residual
+    with torch.no_grad():
+        plan.start.copy_(frames)
+        plan.delta.zero_()
+        _, best_ret = objective(starts, frames)
+        first, best = float(best_ret.mean()), torch.zeros_like(plan.delta)
+        for _ in range(samples - 1):
+            plan.delta.normal_(0.0, sigma)
+            _, ret = objective(starts, frames)
+            better = ret > best_ret
+            best = torch.where(better[:, None, None], plan.delta, best)
+            best_ret = torch.where(better, ret, best_ret)
+        plan.delta.copy_(best)
+    return {"return_before": first, "return_after": float(best_ret.mean())}
+
+
+def plan_actions(
+    alg: Any,
+    policy: ClipPolicy,
+    nominal: ClipPolicy,
+    objective: Callable[[TensorDict, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+    starts: TensorDict,
+    frames: torch.Tensor,
+    steps: int,
+    lr: float,
+) -> dict[str, float]:
+    """Optimize ``policy``'s :class:`ActionPlan` by Adam through the frozen world model, from ``nominal``'s actions.
+
+    Args:
+        alg: The loaded world-model FB-CPR algorithm.
+        policy: A clip policy whose residual is an :class:`ActionPlan`.
+        nominal: The zero-shot clip policy whose imagined actions start the plan.
+        objective: From :func:`plan_objective` for ``policy``.
+        starts: Raw current observations, ``(B, ...)``.
+        frames: The clip frame each env aims for next, ``(B,)``.
+        steps: Adam steps.
+        lr: Adam learning rate.
+
+    Returns:
+        The imagined return before the first and after the last step.
+    """
+    plan = policy.residual
+    with torch.no_grad():
+        rollout = imagine_tracking(alg, nominal, starts, frames, plan.actions.shape[1])
+        plan.actions.copy_(rollout["actions"].transpose(0, 1))
+        plan.start.copy_(frames)
+    return _adam(plan.actions, objective, starts, frames, steps, lr)
 
 
 def imagine_tracking(
@@ -270,7 +377,7 @@ def imagine_tracking(
     noise = {g: s.new_zeros(s.shape[0], w) for g, w in learner.imagined_obs.noise_width.items()}
     obs = starts.select(*groups)
     policy.reset()
-    states, norms, residuals, steps = [], [], [], []
+    states, norms, residuals, steps, actions = [], [], [], [], []
     for k in range(horizon):
         f = frames + k
         action, dz = policy(obs, f, alg._normalize)
@@ -282,12 +389,14 @@ def imagine_tracking(
         norms.append(alg._normalize(obs))
         residuals.append(dz)
         steps.append(f)
+        actions.append(action)
     return {
         "states": torch.stack(states),
         "norms": norms,
         "residuals": torch.stack(residuals),
         "frames": torch.stack(steps).clamp(max=policy.targets.z_track.shape[0] - 1),
         "last_obs": obs,
+        "actions": torch.stack(actions),
     }
 
 
@@ -349,12 +458,13 @@ def tracking_loss(
     penalty = rollout["residuals"].pow(2).sum(-1).mean()
     loss = -ret.mean() + residual_weight * penalty
     z_track = t.z_track[frames]
-    if policy.residual.kind == "action_policy":
+    if policy.residual.kind in ("action_policy", "action_plan"):
         cos = torch.ones_like(z_track[..., 0])
     else:
         cos = nn.functional.cosine_similarity(project(z_track + rollout["residuals"]), z_track, dim=-1)
     logs = {
         "imagined_return": ret.mean().detach(),
+        "returns": ret.detach(),
         "reward_std": reward_std,
         "imagined_joint_error": joint_err.mean().detach(),
         "imagined_height_error": height_err.mean().detach(),

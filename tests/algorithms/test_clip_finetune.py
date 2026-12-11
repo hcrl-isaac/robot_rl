@@ -273,3 +273,34 @@ def test_latent_change_counts_the_step_from_the_last_applied_latent(monkeypatch:
     plan_policy.residual.has_prev = True
     expected = (2 * targets.z_track[0]).pow(2).sum()
     torch.testing.assert_close(latent_change(plan_policy, rollout), expected)
+
+
+def test_compiled_objective_is_reused_across_clips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One compiled objective serves new targets, plans and terminal weights, with the eager values and no recompile."""
+    from torch._dynamo.utils import counters
+
+    alg, rows, _, policy, width = _setup("latent_policy", monkeypatch)
+    torch.nn.init.normal_(alg.world_model.dynamics[-1].weight, std=0.1)
+    for net in (alg.actor, alg.backward_map, alg.forward_map, alg.world_model):
+        net.requires_grad_(False)
+    torch._dynamo.reset()
+    frames = 2 * torch.randint(0, (STEPS - H) // 2, (rows.batch_size[0],))
+    compiles = []
+    for scale in (0.5, 0.9):
+        z = project(torch.randn(STEPS, alg.z_dim))
+        targets = ClipTargets(z, z.clone(), torch.randn(STEPS, width - 1), torch.ones(STEPS), tail_latents(z, 0.9, 3))
+        plan_policy = ClipPolicy(alg, PlanResidual(rows.batch_size[0], H, alg.z_dim), targets, policy.actor_group, 2)
+        plan_policy.residual.start.copy_(frames)
+        torch.nn.init.normal_(plan_policy.residual.delta, std=0.1)
+        weight = torch.tensor(scale)
+
+        def loss_fn(rollout: dict) -> tuple:
+            return tracking_loss(
+                alg, plan_policy, rollout, "features", slice(1, width), slice(0, 1), 1.0, 0.01, False, weight
+            )
+
+        eager = plan_objective(alg, plan_policy, H, loss_fn)
+        compiled = torch.compile(eager, fullgraph=True)
+        torch.testing.assert_close(compiled(rows, frames)[0], eager(rows, frames)[0], rtol=1e-4, atol=1e-5)
+        compiles.append(counters["aot_autograd"]["total"])
+    assert compiles[1] == compiles[0], compiles

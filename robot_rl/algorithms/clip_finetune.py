@@ -308,11 +308,12 @@ def sample_latent(
     with torch.no_grad():
         plan.start.copy_(frames)
         plan.delta.zero_()
-        _, best_ret = objective(starts, frames)
+        # Clone: a CUDA-graph-compiled objective overwrites its outputs on the next call.
+        best_ret = objective(starts, frames)[1].clone()
         first, best = float(best_ret.mean()), torch.zeros_like(plan.delta)
         for _ in range(samples - 1):
             plan.delta.normal_(0.0, sigma)
-            _, ret = objective(starts, frames)
+            ret = objective(starts, frames)[1].clone()
             better = ret > best_ret
             best = torch.where(better[:, None, None], plan.delta, best)
             best_ret = torch.where(better, ret, best_ret)

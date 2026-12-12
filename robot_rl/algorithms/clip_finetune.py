@@ -302,7 +302,7 @@ def tracking_loss(
     residual_weight: float,
     bootstrap: bool,
     reward_scale: float = 1.0,
-    terminal_scale: float = 0.0,
+    terminal_scale: float | torch.Tensor = 0.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Return the negative imagined return plus the residual penalty, and the terms to log.
 
@@ -341,7 +341,8 @@ def tracking_loss(
         z_h = project(t.z_track[last.clamp(max=t.z_track.shape[0] - 1)])
         q = (alg.forward_map(rollout["norms"][-1], z_h, action) * z_h).sum(-1)
         ret = ret + reward_scale * alg.gamma**H * (q.mean(0) if q.dim() > 1 else q)
-    if terminal_scale:
+    # a tensor scale can change between calls without recompiling a compiled caller
+    if isinstance(terminal_scale, torch.Tensor) or terminal_scale:
         z_h = t.z_tail[(frames[-1] + 1).clamp(max=t.z_tail.shape[0] - 1)]
         norm_h = rollout["norms"][-1]
         q = (alg.forward_map(norm_h, z_h, alg.actor(norm_h, z_h)) * z_h).sum(-1)

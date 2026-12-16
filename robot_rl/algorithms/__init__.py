@@ -9,6 +9,7 @@ from .cvae_distillation import CvaeDistillation
 from .distillation import Distillation
 from .distillation_ppo import DistillationPPO
 from .fb_cpr import FbCpr
+from .interactive_fb_cpr import InteractiveFbCpr
 from .ppo import PPO
 from .sac import SAC
 from .world_model_ac import WorldModelAC
@@ -21,6 +22,7 @@ __all__ = [
     "Distillation",
     "DistillationPPO",
     "FbCpr",
+    "InteractiveFbCpr",
     "WorldModelAC",
     "WorldModelFbCpr",
 ]

@@ -53,8 +53,6 @@ class MLPModel(nn.Module):
         input_dim_override: int | None = None,
         append_obs_groups: bool = False,
         memory_only: bool = False,
-        num_heads: int = 1,
-        min_head_usage: float = 0.0,
     ) -> None:
         """Initialize the MLP-based model.
 
@@ -83,10 +81,6 @@ class MLPModel(nn.Module):
             memory_only: When ``True``, skip building the MLP head and output distribution. Used when a
                 memory-bearing model (RNN/TXL) is constructed solely to provide a shared latent to downstream
                 heads -- :meth:`forward` then returns the memory module's latent directly.
-            num_heads: Output layers blended per row by a softmax gate on the last hidden layer, trained end to end
-                (see :class:`BlendedHead`). 1 keeps a single output layer.
-            min_head_usage: Batch-mean gate weight below which :meth:`head_usage_penalty` charges a head, so the gate
-                cannot settle on one head early. It does not say which rows a head is for. 0 disables it.
         """
         super().__init__()
 
@@ -117,11 +111,6 @@ class MLPModel(nn.Module):
         else:
             self.obs_normalizer = torch.nn.Identity()
 
-        self.num_heads = num_heads
-        self.min_head_usage = min_head_usage
-        # gate weights (N, num_heads) of the last forward pass, and fixed ones that replace the learned gate when set
-        self.head_weights: torch.Tensor | None = None
-        self.frozen_head_weights: torch.Tensor | None = None
         # Memory-only mode excludes the MLP and distribution (only uses latent)
         if memory_only:
             self.distribution = None
@@ -153,9 +142,6 @@ class MLPModel(nn.Module):
         if self.distribution is not None:
             self.distribution.init_mlp_weights(self.mlp)
 
-        if num_heads > 1:
-            self.mlp[-1] = BlendedHead(self.mlp[-1], num_heads)
-
     def forward(
         self,
         obs: TensorDict,
@@ -181,7 +167,7 @@ class MLPModel(nn.Module):
         if self.memory_only:
             return latent
         # MLP forward pass
-        mlp_output = self._mlp_forward(latent)
+        mlp_output = self.mlp(latent)
         # If stochastic output is requested, update the distribution and sample from it, otherwise return MLP output
         if self.distribution is not None:
             if stochastic_output:
@@ -213,7 +199,7 @@ class MLPModel(nn.Module):
             latent = torch.cat([latent, obs_tensor], dim=-1)
         if args:
             latent = torch.cat([latent, *args], dim=-1)
-        mlp_output = self._mlp_forward(latent)
+        mlp_output = self.mlp(latent)
         if self.distribution is not None:
             if stochastic_output:
                 self.distribution.update(mlp_output)
@@ -222,25 +208,6 @@ class MLPModel(nn.Module):
         if self.last_activation is not None:
             mlp_output = self.last_activation(mlp_output)
         return mlp_output
-
-    def _mlp_forward(self, latent: torch.Tensor) -> torch.Tensor:
-        """Apply the MLP, keeping the gate weights when its output layer is a :class:`BlendedHead`."""
-        if self.num_heads == 1:
-            return self.mlp(latent)
-        hidden = latent
-        for layer in list(self.mlp)[:-1]:
-            hidden = layer(hidden)
-        head: BlendedHead = self.mlp[-1]  # type: ignore[assignment]
-        weights = head.gate_weights(hidden)
-        if self.frozen_head_weights is not None:
-            weights = self.frozen_head_weights.to(weights).expand_as(weights)
-        self.head_weights = weights
-        return head.blend(hidden, weights)
-
-    def head_usage_penalty(self) -> torch.Tensor:
-        """Squared shortfall of each head's batch-mean gate weight below ``min_head_usage``, relative to it."""
-        usage = self.head_weights.flatten(0, -2).mean(dim=0)  # type: ignore[union-attr]
-        return (1.0 - usage / self.min_head_usage).clamp_min(0.0).square().sum()
 
     def get_latent(self, obs: TensorDict, *args: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Build the model latent by concatenating and normalizing selected observation groups and additional inputs."""
@@ -302,7 +269,7 @@ class MLPModel(nn.Module):
         (e.g. ``SquashedTanhGaussianDistribution``).
         """
         latent = self.get_latent(obs, *args)
-        mlp_output = self._mlp_forward(latent)
+        mlp_output = self.mlp(latent)
         self.distribution.update(mlp_output)  # type: ignore
         return self.distribution.sample_and_log_prob(std_clip=std_clip)  # type: ignore
 
@@ -368,46 +335,6 @@ class MLPModel(nn.Module):
             )
         # a Linear bias is (out,) and a ParallelLinear bias (num_parallel, 1, out)
         return biases[-1].shape[-1]
-
-
-class BlendedHead(nn.Module):
-    """Several linear output layers blended per row by a softmax gate that reads the same hidden features.
-
-    The gate starts uniform and the heads start around the original layer with offsets that cancel in the blend, so
-    an untrained blend equals the original layer while the gate still has a difference to learn from.
-    """
-
-    def __init__(self, layer: nn.Linear, num_heads: int) -> None:
-        """Build the gate and the heads from an initialized output layer.
-
-        Args:
-            layer: The single output layer the heads start around.
-            num_heads: Number of output layers.
-        """
-        super().__init__()
-        # before the heads: ``MLPModel.head_output_width`` reads the model's last bias
-        self.gate = nn.Linear(layer.in_features, num_heads)
-        nn.init.zeros_(self.gate.weight)
-        nn.init.zeros_(self.gate.bias)
-        self.heads = nn.ModuleList([copy.deepcopy(layer) for _ in range(num_heads)])
-        with torch.no_grad():
-            noise = 0.5 * layer.weight.std() * torch.randn(num_heads, *layer.weight.shape)
-            noise -= noise.mean(dim=0, keepdim=True)
-            for head, offset in zip(self.heads, noise, strict=True):
-                head.weight += offset
-
-    def gate_weights(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Return each head's share per row, shape ``(..., num_heads)``, summing to 1."""
-        return torch.softmax(self.gate(hidden), dim=-1)
-
-    def blend(self, hidden: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        """Return the heads' outputs averaged with ``weights``."""
-        outputs = torch.stack([head(hidden) for head in self.heads], dim=-1)
-        return (outputs * weights.unsqueeze(-2)).sum(dim=-1)
-
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Blend the heads with the learned gate."""
-        return self.blend(hidden, self.gate_weights(hidden))
 
 
 class _TorchMLPModel(nn.Module):

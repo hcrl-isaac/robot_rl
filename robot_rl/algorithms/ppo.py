@@ -525,10 +525,6 @@ class PPO:
             else:
                 loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
 
-            # keep every head of a blended actor in use; symmetry's extra rows count too
-            if self.num_updates_done >= self.actor_warmup_iters and getattr(self._raw_actor, "min_head_usage", 0.0) > 0:
-                loss = loss + self._raw_actor.head_usage_penalty()
-
             # RND loss
             rnd_loss = self.rnd.compute_loss(batch.observations[:original_batch_size]) if self.rnd else None  # type: ignore
 
@@ -644,14 +640,6 @@ class PPO:
             loss_dict["Loss/symmetry"] = mean_symmetry_loss
         if mean_encoder_l2_loss is not None:
             loss_dict["Loss/encoder_l2"] = mean_encoder_l2_loss
-
-        # Share of each head of a blended actor over the last mini-batch, and how decided the gate is per row
-        head_weights = getattr(self._raw_actor, "head_weights", None)
-        if head_weights is not None:
-            head_weights = head_weights.detach().flatten(0, -2)
-            for k, share in enumerate(head_weights.mean(dim=0).tolist()):
-                loss_dict[f"Policy/head_{k}_share"] = share
-            loss_dict["Policy/head_max_share"] = head_weights.max(dim=-1).values.mean().item()
 
         # Train the style discriminators on this rollout's policy states before the storage is cleared
         if self.style is not None:

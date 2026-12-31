@@ -59,10 +59,12 @@ def _build(tmp_path: Path, state_weighting: bool = True, **algorithm: object) ->
 
 
 def _collect(alg: SAC, env: _StyleEnv, steps: int = 12) -> None:
-    obs = env.get_observations()
-    for _ in range(steps):
-        obs, rewards, dones, extras = env.step(alg.act(obs))
-        alg.process_env_step(obs, rewards, dones, extras)
+    # as the runner collects: anything kept from here is an inference tensor
+    with torch.inference_mode():
+        obs = env.get_observations()
+        for _ in range(steps):
+            obs, rewards, dones, extras = env.step(alg.act(obs))
+            alg.process_env_step(obs, rewards, dones, extras)
 
 
 @pytest.mark.parametrize("n_steps", [1, 3])

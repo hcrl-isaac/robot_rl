@@ -397,17 +397,19 @@ class StyleAgreement(nn.Module):
         """
         # one scale for both targets, so a small style weight does not starve its half of the regression
         style = style / (style.std() + 1e-8)
-        self.normalizer.update(obs.to(self.device))  # type: ignore[operator]
-        total, count = 0.0, 0
-        for ids in torch.randperm(obs.shape[0], device=obs.device).split(self.batch_size):
-            eps = noise[ids].to(self.device)
-            target = torch.cat([task[ids].to(self.device) * eps, style[ids].to(self.device) * eps], dim=-1)
-            loss = (self.net(self.normalizer(obs[ids].to(self.device))) - target).square().mean()
-            self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
-            total += loss.item()
-            count += 1
+        # the runner computes returns in inference mode, where nothing can be fitted
+        with torch.inference_mode(False):
+            self.normalizer.update(obs.to(self.device))  # type: ignore[operator]
+            total, count = 0.0, 0
+            for ids in torch.randperm(obs.shape[0], device=obs.device).split(self.batch_size):
+                eps = noise[ids].to(self.device)
+                target = torch.cat([task[ids].to(self.device) * eps, style[ids].to(self.device) * eps], dim=-1)
+                loss = (self.net(self.normalizer(obs[ids].to(self.device))) - target).square().mean()
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+                total += loss.item()
+                count += 1
         return total / max(count, 1)
 
 

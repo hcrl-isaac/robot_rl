@@ -683,10 +683,11 @@ class TestStyleAgreement:
             ppo.style_agreement.weights = lambda o, fill=fill: torch.full((o.shape[0], 1), fill)
             torch.manual_seed(1)
             ppo.storage.clear()
-            for _ in range(NUM_STEPS):
-                ppo.act(obs)
-                ppo.process_env_step(obs, torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.uint8), {})
-            ppo.compute_returns(obs)
+            with torch.inference_mode():  # as the runner collects
+                for _ in range(NUM_STEPS):
+                    ppo.act(obs)
+                    ppo.process_env_step(obs, torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.uint8), {})
+                ppo.compute_returns(obs)
             adv = ppo.storage.returns - ppo.storage.values
             adv = (adv - adv.mean(dim=(0, 1), keepdim=True)) / (adv.std(dim=(0, 1), keepdim=True) + 1e-8)
             weights = ppo.style.stream_weights * ppo.style.weight * torch.tensor(ppo.style_paid, dtype=adv.dtype)

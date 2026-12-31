@@ -275,38 +275,64 @@ class TestMLPModelExport:
             onnx.checker.check_model(loaded)
 
 
-class TestHeadGate:
-    """Tests for the flag-selected output layer."""
+class TestBlendedHead:
+    """Tests for output layers blended by a learned gate."""
 
-    def _gated(self) -> tuple[MLPModel, TensorDict]:
-        actor, obs = _make_mlp_model(stochastic=True, head_gate_group="flag")
-        obs["flag"] = torch.tensor([[0.0], [1.0], [0.0], [1.0]])
-        return actor, obs
+    def _blended(self, **kwargs) -> tuple[MLPModel, TensorDict]:
+        return _make_mlp_model(stochastic=True, num_heads=2, **kwargs)
 
-    def test_heads_start_equal(self) -> None:
-        """Both output layers start from the same weights, so the flag changes nothing before training."""
-        actor, obs = self._gated()
-        plain = actor(obs)
-        obs["flag"] = 1.0 - obs["flag"]
-        assert torch.allclose(actor(obs), plain)
-
-    def test_flag_selects_head(self) -> None:
-        """Rows read out through the head their flag selects, and only that head gets their gradient."""
-        actor, obs = self._gated()
-        with torch.no_grad():
-            actor.gated_head.bias.add_(1.0)  # type: ignore[union-attr]
+    def test_starts_uniform_and_matches_a_single_layer(self) -> None:
+        """Before training the gate is uniform and the heads' offsets cancel, but the heads do differ."""
+        actor, obs = self._blended()
         out = actor(obs)
-        obs_zero = obs.clone()
-        obs_zero["flag"] = torch.zeros(NUM_ENVS, 1)
-        base = actor(obs_zero)
-        flagged = obs["flag"].squeeze(-1) > 0.5
-        assert torch.allclose(out[~flagged], base[~flagged])
-        assert torch.allclose(out[flagged], base[flagged] + 1.0)
-        actor(obs)[~flagged].sum().backward()
-        assert actor.gated_head.weight.grad.abs().sum() == 0  # type: ignore[union-attr]
+        head = actor.mlp[-1]
+        assert torch.allclose(actor.head_weights, torch.full((NUM_ENVS, 2), 0.5))
+        assert not torch.allclose(head.heads[0].weight, head.heads[1].weight)
+        hidden = actor.get_latent(obs)
+        for layer in list(actor.mlp)[:-1]:
+            hidden = layer(hidden)
+        mean = sum(h.weight for h in head.heads) / 2
+        assert torch.allclose(out, hidden @ mean.T + head.heads[0].bias, atol=1e-5)
 
-    def test_export_refused(self) -> None:
-        """An export has no flag input, so it is refused rather than silently dropping the second head."""
-        actor, _ = self._gated()
-        with pytest.raises(NotImplementedError):
-            actor.as_jit()
+    def test_gate_learns(self) -> None:
+        """The action loss reaches the gate and both heads."""
+        actor, obs = self._blended()
+        actor(obs).square().sum().backward()
+        head = actor.mlp[-1]
+        assert all(m.weight.grad.abs().sum() > 0 for m in (head.gate, *head.heads))
+
+    def test_usage_penalty_only_below_the_floor(self) -> None:
+        """A balanced gate costs nothing; a head used less than the floor is pushed back up."""
+        actor, obs = self._blended(min_head_usage=0.1)
+        actor(obs)
+        assert actor.head_usage_penalty().item() == 0.0
+        gate = actor.mlp[-1].gate
+        with torch.no_grad():
+            gate.bias[0] = 5.0
+        actor(obs)
+        actor.head_usage_penalty().backward()
+        assert gate.bias.grad[1] < 0 < gate.bias.grad[0]
+
+    def test_frozen_weights_replace_the_gate(self) -> None:
+        """With frozen weights every row reads the heads out in the same shares."""
+        actor, obs = self._blended()
+        actor.frozen_head_weights = torch.tensor([1.0, 0.0])
+        out = actor(obs)
+        hidden = actor.get_latent(obs)
+        for layer in list(actor.mlp)[:-1]:
+            hidden = layer(hidden)
+        assert torch.allclose(out, actor.mlp[-1].heads[0](hidden))
+
+    def test_jit_export_keeps_the_gate(self) -> None:
+        """The exported policy carries the gate, needing no input besides the observations."""
+        actor, obs = self._blended()
+        with torch.no_grad():
+            actor.mlp[-1].gate.weight.normal_()
+        actor.eval()
+        jit = torch.jit.script(actor.as_jit())
+        assert torch.allclose(jit(actor.get_latent(obs)), actor(obs), atol=1e-5)
+
+    def test_output_width(self) -> None:
+        """The output width is read from a head, not from the gate."""
+        actor, obs = self._blended()
+        assert MLPModel.head_output_width(actor.state_dict()) == actor(obs).shape[-1]

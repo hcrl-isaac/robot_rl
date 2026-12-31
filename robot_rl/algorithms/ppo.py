@@ -16,6 +16,7 @@ from typing import Any
 from robot_rl.env import VecEnv
 from robot_rl.extensions import (
     RandomNetworkDistillation,
+    StyleAgreement,
     StyleDiscriminators,
     Symmetry,
     resolve_rnd_config,
@@ -156,6 +157,15 @@ class PPO:
 
         # Add storage
         self.storage = storage
+
+        # Per-state style weight, learned from the rollouts; it only shapes the advantages, not the policy's inputs
+        self.style_agreement: StyleAgreement | None = None
+        if self.style is not None and self.style.state_weighting:
+            if self.memory is not None or self.actor.is_recurrent:
+                raise ValueError("state_weighting reads flat observations and is not supported for recurrent policies.")
+            num_obs = sum(storage.observations[g].shape[-1] for g in self.critic.obs_groups)
+            self.style_agreement = StyleAgreement(num_obs, storage.actions.shape[-1], device=self.device)
+        self.style_stats: dict[str, float] = {}
         self.transition = RolloutStorage.Transition()
 
         # PPO parameters
@@ -362,10 +372,28 @@ class PPO:
                 overruled = (task.abs() > self.style.task_priority) & (task * style < 0)  # type: ignore[union-attr]
                 style = torch.where(overruled, torch.zeros_like(style), style)
                 self.style_overruled = overruled.float().mean().item()
+            if self.style_agreement is not None:
+                style = style * self._style_state_weights(task, style)
             st.advantages = task + style
         # Normalize the advantages if per minibatch normalization is not used
         elif not self.normalize_advantage_per_mini_batch:
             st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
+
+    def _style_state_weights(self, task: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+        """Per-state style weights for this rollout, from an estimate this rollout has not been fitted to yet."""
+        st = self.storage
+        flat = st.observations.flatten(0, 1)
+        obs = torch.cat([flat[g] for g in self.critic.obs_groups], dim=-1)
+        weights = self.style_agreement.weights(obs)  # type: ignore[union-attr]
+        mean, std = st.distribution_params  # type: ignore[misc]
+        noise = ((st.actions - mean) / std).flatten(0, 1)
+        loss = self.style_agreement.update(obs, noise, task.flatten(0, 1), style.flatten(0, 1))  # type: ignore[union-attr]
+        self.style_stats = {
+            "Style/state_weight": weights.mean().item(),
+            "Style/state_weight_below_half": (weights < 0.5).float().mean().item(),
+            "Loss/style_agreement": loss,
+        }
+        return weights.reshape(task.shape).to(task.device)
 
     def update(self) -> dict[str, float]:
         """Run optimization epochs over stored batches and return mean losses."""
@@ -497,6 +525,10 @@ class PPO:
             else:
                 loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
 
+            # keep every head of a blended actor in use; symmetry's extra rows count too
+            if self.num_updates_done >= self.actor_warmup_iters and getattr(self._raw_actor, "min_head_usage", 0.0) > 0:
+                loss = loss + self._raw_actor.head_usage_penalty()
+
             # RND loss
             rnd_loss = self.rnd.compute_loss(batch.observations[:original_batch_size]) if self.rnd else None  # type: ignore
 
@@ -613,6 +645,14 @@ class PPO:
         if mean_encoder_l2_loss is not None:
             loss_dict["Loss/encoder_l2"] = mean_encoder_l2_loss
 
+        # Share of each head of a blended actor over the last mini-batch, and how decided the gate is per row
+        head_weights = getattr(self._raw_actor, "head_weights", None)
+        if head_weights is not None:
+            head_weights = head_weights.detach().flatten(0, -2)
+            for k, share in enumerate(head_weights.mean(dim=0).tolist()):
+                loss_dict[f"Policy/head_{k}_share"] = share
+            loss_dict["Policy/head_max_share"] = head_weights.max(dim=-1).values.mean().item()
+
         # Train the style discriminators on this rollout's policy states before the storage is cleared
         if self.style is not None:
             flat_obs = self.storage.observations.flatten(0, 1)
@@ -623,6 +663,7 @@ class PPO:
             loss_dict["Style/weight"] = self.style.weight
             if self.style.task_priority is not None:
                 loss_dict["Style/overruled"] = self.style_overruled
+            loss_dict.update(self.style_stats)
 
         # Clear the storage
         self.storage.clear()
@@ -742,6 +783,9 @@ class PPO:
         if self.style is not None:
             saved_dict["style_state_dict"] = self.style.state_dict()
             saved_dict["style_optimizer_state_dict"] = self.style.optimizer.state_dict()
+        if self.style_agreement is not None:
+            saved_dict["style_agreement_state_dict"] = self.style_agreement.state_dict()
+            saved_dict["style_agreement_optimizer_state_dict"] = self.style_agreement.optimizer.state_dict()
         return saved_dict
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
@@ -786,6 +830,10 @@ class PPO:
             self.style.load_state_dict(loaded_dict["style_state_dict"], strict=strict)
             if load_cfg.get("optimizer") and "style_optimizer_state_dict" in loaded_dict:
                 self.style.optimizer.load_state_dict(loaded_dict["style_optimizer_state_dict"])
+            if self.style_agreement is not None and "style_agreement_state_dict" in loaded_dict:
+                self.style_agreement.load_state_dict(loaded_dict["style_agreement_state_dict"], strict=strict)
+                if load_cfg.get("optimizer"):
+                    self.style_agreement.optimizer.load_state_dict(loaded_dict["style_agreement_optimizer_state_dict"])
         return load_cfg.get("iteration", False)
 
     def get_policy(self) -> nn.Module:

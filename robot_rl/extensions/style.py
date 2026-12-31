@@ -43,6 +43,7 @@ class StyleDiscriminators(nn.Module):
         gate_threshold: float | None = None,
         selection: str = "gates",
         task_priority: float | None = None,
+        state_weighting: bool = False,
         reward_clip: float = 5.0,
         load_experts: bool = True,
         device: str = "cpu",
@@ -74,6 +75,8 @@ class StyleDiscriminators(nn.Module):
                 ``"best"`` the one whose discriminator scores it highest (``gate_group`` is then ignored).
             task_priority: When set, a transition's style advantage is dropped where the standardized task advantage
                 exceeds this magnitude and points the other way, so style decides only where the task is indifferent.
+            state_weighting: Fade the style advantage per state by how far it pushes the policy against the task
+                (see :class:`StyleAgreement`, which PPO builds and trains).
             reward_clip: Symmetric clip on the normalized style rewards.
             load_experts: Load the expert datasets (False for inference-only use; ``update`` then fails).
             device: Device.
@@ -111,6 +114,7 @@ class StyleDiscriminators(nn.Module):
             raise ValueError(f"selection must be 'gates' or 'best', not {selection!r}")
         self.selection = selection
         self.task_priority = task_priority
+        self.state_weighting = state_weighting
         self.paid: list[torch.Tensor | None] = [None] * len(experts)
         self.reward_clip = reward_clip
         self.state_normalization = state_normalization
@@ -328,6 +332,83 @@ class StyleDiscriminators(nn.Module):
             return final_value
         frac = (step - initial_step) / (final_step - initial_step)
         return self.initial_weight + (final_value - self.initial_weight) * frac
+
+
+class StyleAgreement(nn.Module):
+    """Per-state agreement between the directions the task and style advantages push the policy's mean action.
+
+    For a Gaussian policy the push on the mean at a state is ``E[A * eps]``, with ``eps`` the standardized action
+    noise. A single sample of it is almost all noise, so a network regresses it on the state for both advantages, which
+    pools similar states. Style keeps full weight where the two directions agree or are unrelated, and
+    fades to zero as they become opposite.
+    """
+
+    def __init__(
+        self,
+        num_obs: int,
+        num_actions: int,
+        hidden_dims: tuple[int, ...] | list[int] = (256, 128),
+        learning_rate: float = 3e-4,
+        batch_size: int = 16384,
+        device: str = "cpu",
+    ) -> None:
+        """Build the regression network.
+
+        Args:
+            num_obs: Width of the state the directions are regressed on.
+            num_actions: Number of action dimensions.
+            hidden_dims: Hidden dimensions of the network.
+            learning_rate: Learning rate of the regression.
+            batch_size: Mini-batch size; one pass over the rollout per update.
+            device: Device.
+        """
+        super().__init__()
+        self.device = device
+        self.batch_size = batch_size
+        self.normalizer = EmpiricalNormalization(shape=[num_obs], until=int(1.0e8)).to(device)
+        self.net = MLP(num_obs, 2 * num_actions, hidden_dims, activation="elu").to(device)
+        # no direction before any data: every state starts at full style weight
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=learning_rate)
+
+    def directions(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the estimated task and style pushes on the mean action, each ``(N, num_actions)``."""
+        task, style = self.net(self.normalizer(obs)).chunk(2, dim=-1)
+        return task, style
+
+    def weights(self, obs: torch.Tensor) -> torch.Tensor:
+        """Return the style weight per row, ``(N, 1)``: 1 + the directions' cosine, at most 1."""
+        with torch.no_grad():
+            out = []
+            for chunk in obs.split(self.batch_size * 8):
+                cos = torch.cosine_similarity(*self.directions(chunk.to(self.device)), dim=-1)
+                out.append((1.0 + cos).clamp(0.0, 1.0))
+            return torch.cat(out).unsqueeze(-1)
+
+    def update(self, obs: torch.Tensor, noise: torch.Tensor, task: torch.Tensor, style: torch.Tensor) -> float:
+        """Regress both pushes on one rollout and return the mean loss.
+
+        Args:
+            obs: States, ``(N, num_obs)``.
+            noise: Standardized action noise ``(a - mean) / std``, ``(N, num_actions)``.
+            task: Standardized task advantage, ``(N, 1)``.
+            style: Combined style advantage, ``(N, 1)``.
+        """
+        # one scale for both targets, so a small style weight does not starve its half of the regression
+        style = style / (style.std() + 1e-8)
+        self.normalizer.update(obs.to(self.device))  # type: ignore[operator]
+        total, count = 0.0, 0
+        for ids in torch.randperm(obs.shape[0], device=obs.device).split(self.batch_size):
+            eps = noise[ids].to(self.device)
+            target = torch.cat([task[ids].to(self.device) * eps, style[ids].to(self.device) * eps], dim=-1)
+            loss = (self.net(self.normalizer(obs[ids].to(self.device))) - target).square().mean()
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
+            total += loss.item()
+            count += 1
+        return total / max(count, 1)
 
 
 def resolve_style_config(alg_cfg: dict, obs: TensorDict, obs_groups: dict[str, list[str]]) -> dict:

@@ -16,6 +16,7 @@ from typing import Any
 from robot_rl.env import VecEnv
 from robot_rl.extensions import (
     RandomNetworkDistillation,
+    StyleAgreement,
     StyleDiscriminators,
     Symmetry,
     resolve_rnd_config,
@@ -156,6 +157,15 @@ class PPO:
 
         # Add storage
         self.storage = storage
+
+        # Per-state style weight, learned from the rollouts; it only shapes the advantages, not the policy's inputs
+        self.style_agreement: StyleAgreement | None = None
+        if self.style is not None and self.style.state_weighting:
+            if self.memory is not None or self.actor.is_recurrent:
+                raise ValueError("state_weighting reads flat observations and is not supported for recurrent policies.")
+            num_obs = sum(storage.observations[g].shape[-1] for g in self.critic.obs_groups)
+            self.style_agreement = StyleAgreement(num_obs, storage.actions.shape[-1], device=self.device)
+        self.style_stats: dict[str, float] = {}
         self.transition = RolloutStorage.Transition()
 
         # PPO parameters
@@ -175,6 +185,7 @@ class PPO:
         # per-stream record of whether a gate ever opened in the current rollout; the rewards cannot say, since
         # the time-out bootstrap lands in every stream
         self.style_paid = [False] * (self.num_reward_streams - 1)
+        self.style_overruled = 0.0
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.adaptive_lr_once_per_iteration = adaptive_lr_once_per_iteration
@@ -287,7 +298,7 @@ class PPO:
             # obs is the next state, which for a done env is the new episode's spawn: it scores nothing here
             alive = (1.0 - dones.view(-1, 1).float()).to(self.device)
             style_rewards = self.style.compute_rewards(obs) * alive
-            for k, gate in enumerate(self.style.gate_masks(obs)):
+            for k, gate in enumerate(self.style.paid):
                 paid = alive.squeeze(-1) if gate is None else (gate & alive.squeeze(-1).bool())
                 self.style_paid[k] |= bool(paid.any())
             self.transition.rewards = torch.cat([self.transition.rewards.view(-1, 1), style_rewards], dim=-1)
@@ -354,10 +365,35 @@ class PPO:
             # a stream whose gate never opened standardizes to unit-variance value noise, so it would enter the
             # sum at full weight
             weights[1:] *= torch.tensor(self.style_paid, device=adv.device, dtype=adv.dtype)
-            st.advantages = (adv * weights).sum(dim=-1, keepdim=True)
+            task = adv[..., :1]
+            style = (adv[..., 1:] * weights[1:]).sum(dim=-1, keepdim=True)
+            if self.style.task_priority is not None:  # type: ignore[union-attr]
+                # a confident task advantage keeps its sign: style breaks ties, it does not overrule the task
+                overruled = (task.abs() > self.style.task_priority) & (task * style < 0)  # type: ignore[union-attr]
+                style = torch.where(overruled, torch.zeros_like(style), style)
+                self.style_overruled = overruled.float().mean().item()
+            if self.style_agreement is not None:
+                style = style * self._style_state_weights(task, style)
+            st.advantages = task + style
         # Normalize the advantages if per minibatch normalization is not used
         elif not self.normalize_advantage_per_mini_batch:
             st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
+
+    def _style_state_weights(self, task: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+        """Per-state style weights for this rollout, from an estimate this rollout has not been fitted to yet."""
+        st = self.storage
+        flat = st.observations.flatten(0, 1)
+        obs = torch.cat([flat[g] for g in self.critic.obs_groups], dim=-1)
+        weights = self.style_agreement.weights(obs)  # type: ignore[union-attr]
+        mean, std = st.distribution_params  # type: ignore[misc]
+        noise = ((st.actions - mean) / std).flatten(0, 1)
+        loss = self.style_agreement.update(obs, noise, task.flatten(0, 1), style.flatten(0, 1))  # type: ignore[union-attr]
+        self.style_stats = {
+            "Style/state_weight": weights.mean().item(),
+            "Style/state_weight_below_half": (weights < 0.5).float().mean().item(),
+            "Loss/style_agreement": loss,
+        }
+        return weights.reshape(task.shape).to(task.device)
 
     def update(self) -> dict[str, float]:
         """Run optimization epochs over stored batches and return mean losses."""
@@ -613,6 +649,9 @@ class PPO:
             for k, name in enumerate(self.style.names):
                 loss_dict[f"Style/{name}_reward"] = self.storage.rewards[..., 1 + k].mean().item()
             loss_dict["Style/weight"] = self.style.weight
+            if self.style.task_priority is not None:
+                loss_dict["Style/overruled"] = self.style_overruled
+            loss_dict.update(self.style_stats)
 
         # Clear the storage
         self.storage.clear()
@@ -732,6 +771,9 @@ class PPO:
         if self.style is not None:
             saved_dict["style_state_dict"] = self.style.state_dict()
             saved_dict["style_optimizer_state_dict"] = self.style.optimizer.state_dict()
+        if self.style_agreement is not None:
+            saved_dict["style_agreement_state_dict"] = self.style_agreement.state_dict()
+            saved_dict["style_agreement_optimizer_state_dict"] = self.style_agreement.optimizer.state_dict()
         return saved_dict
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
@@ -776,6 +818,10 @@ class PPO:
             self.style.load_state_dict(loaded_dict["style_state_dict"], strict=strict)
             if load_cfg.get("optimizer") and "style_optimizer_state_dict" in loaded_dict:
                 self.style.optimizer.load_state_dict(loaded_dict["style_optimizer_state_dict"])
+            if self.style_agreement is not None and "style_agreement_state_dict" in loaded_dict:
+                self.style_agreement.load_state_dict(loaded_dict["style_agreement_state_dict"], strict=strict)
+                if load_cfg.get("optimizer"):
+                    self.style_agreement.optimizer.load_state_dict(loaded_dict["style_agreement_optimizer_state_dict"])
         return load_cfg.get("iteration", False)
 
     def get_policy(self) -> nn.Module:

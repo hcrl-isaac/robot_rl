@@ -14,7 +14,7 @@ from tensordict import TensorDict
 import pytest
 
 from robot_rl.algorithms.ppo import PPO
-from robot_rl.extensions.style import StyleDiscriminators, resolve_style_config
+from robot_rl.extensions.style import StyleAgreement, StyleDiscriminators, resolve_style_config
 from robot_rl.extensions.symmetry import Symmetry
 from robot_rl.models import MLPModel
 from robot_rl.storage import RolloutStorage
@@ -607,3 +607,91 @@ class TestLoadDefaults:
         fresh, _ = _build_style_ppo(tmp_path)
         fresh.load(saved, load_cfg={"actor": True, "style": True}, strict=True)
         assert not self._diverged(trained, fresh)
+
+
+class TestArbitration:
+    """Tests for best-expert selection and the task advantage's priority over style."""
+
+    def test_best_expert_pays_alone(self, tmp_path: Path) -> None:
+        """With ``selection="best"`` each row pays only the expert that scores it highest, ignoring gate groups."""
+        experts = [
+            {"name": "a", "data_path": _write_expert(tmp_path / "ba.pt", 2.0), "gate_group": "flight"},
+            {"name": "b", "data_path": _write_expert(tmp_path / "bb.pt", -2.0)},
+        ]
+        style = StyleDiscriminators(
+            STYLE_DIM, {"style": ["style"]}, experts, hidden_dims=[32, 32], batch_size=64, selection="best"
+        )
+        style.train()
+        rewards = style.compute_rewards(_obs())
+        paid = torch.stack([m for m in style.paid if m is not None], dim=-1)
+        assert paid.shape == (NUM_ENVS, 2) and bool(paid.any(dim=-1).all())
+        assert (rewards[~paid] == 0).all()
+        assert style.gate_masks(_obs()) == [None, None]
+
+    def test_unknown_selection_raises(self, tmp_path: Path) -> None:
+        """A selection rule other than gates or best is refused."""
+        with pytest.raises(ValueError):
+            _make_style(tmp_path, selection="vote")
+
+    def test_task_priority_drops_conflicting_style(self, tmp_path: Path) -> None:
+        """Where a confident task advantage and the style advantage disagree in sign, only the task's counts."""
+        ppo, obs = _build_style_ppo(tmp_path)
+        ppo.style.task_priority = 0.5
+        ppo.train_mode()
+        for _ in range(NUM_STEPS):
+            ppo.act(obs)
+            ppo.process_env_step(_obs(), torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.uint8), {})
+        ppo.compute_returns(obs)
+        adv = ppo.storage.returns - ppo.storage.values
+        adv = (adv - adv.mean(dim=(0, 1), keepdim=True)) / (adv.std(dim=(0, 1), keepdim=True) + 1e-8)
+        weights = ppo.style.stream_weights * ppo.style.weight * torch.tensor(ppo.style_paid, dtype=adv.dtype)
+        task, style = adv[..., :1], (adv[..., 1:] * weights).sum(-1, keepdim=True)
+        overruled = (task.abs() > 0.5) & (task * style < 0)
+        expected = task + torch.where(overruled, 0.0, style)
+        assert torch.allclose(ppo.storage.advantages, expected, atol=1e-5)
+        assert torch.sign(ppo.storage.advantages[overruled]).eq(torch.sign(task[overruled])).all()
+        assert ppo.style_overruled == pytest.approx(overruled.float().mean().item())
+
+
+class TestStyleAgreement:
+    """Tests for the learned per-state style weight."""
+
+    def test_finds_the_states_where_style_opposes_the_task(self) -> None:
+        """Style fades where its push opposes the task's and stays where they agree, though samples are mostly noise."""
+        torch.manual_seed(0)
+        agreement = StyleAgreement(3, 6, learning_rate=1e-3, batch_size=2048)
+        push = torch.nn.functional.normalize(torch.randn(6), dim=0)
+        for _ in range(60):
+            obs, eps = torch.randn(16384, 3), torch.randn(16384, 6)
+            along = 0.5 * (eps @ push).unsqueeze(-1)
+            task = along + torch.randn(16384, 1)
+            style = torch.where(obs[:, :1] > 0, along, -along) + torch.randn(16384, 1)
+            agreement.update(obs, eps, task, 0.1 * style)
+        obs = torch.randn(4096, 3)
+        weights, agree = agreement.weights(obs), obs[:, :1] > 0.3
+        assert weights[agree].mean() > 0.9
+        assert weights[obs[:, :1] < -0.3].mean() < 0.3
+
+    def test_scales_the_style_advantage(self, tmp_path: Path) -> None:
+        """PPO starts at full style weight, then multiplies the style advantage by the learned one, and saves it."""
+        ppo, obs = _build_style_ppo(tmp_path)
+        ppo.style.state_weighting = True
+        ppo.style_agreement = StyleAgreement(OBS_DIM, NUM_ACTIONS)
+        ppo.train_mode()
+        combined = []
+        for fill in (1.0, 0.25):
+            ppo.style_agreement.weights = lambda o, fill=fill: torch.full((o.shape[0], 1), fill)
+            torch.manual_seed(1)
+            ppo.storage.clear()
+            for _ in range(NUM_STEPS):
+                ppo.act(obs)
+                ppo.process_env_step(obs, torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS, dtype=torch.uint8), {})
+            ppo.compute_returns(obs)
+            adv = ppo.storage.returns - ppo.storage.values
+            adv = (adv - adv.mean(dim=(0, 1), keepdim=True)) / (adv.std(dim=(0, 1), keepdim=True) + 1e-8)
+            weights = ppo.style.stream_weights * ppo.style.weight * torch.tensor(ppo.style_paid, dtype=adv.dtype)
+            expected = adv[..., :1] + fill * (adv[..., 1:] * weights).sum(-1, keepdim=True)
+            assert torch.allclose(ppo.storage.advantages, expected, atol=1e-5)
+            combined.append(ppo.style_stats["Style/state_weight"])
+        assert combined == pytest.approx([1.0, 0.25])
+        assert "style_agreement_state_dict" in ppo.save()

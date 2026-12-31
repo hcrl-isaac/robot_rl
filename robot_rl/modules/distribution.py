@@ -927,8 +927,8 @@ class SquashedTanhGaussianDistribution(Distribution):
         self.init_mean_scale = init_mean_scale
         self.unit_log_prob = unit_log_prob
         self._start = torch.as_tensor(start, dtype=torch.float).expand(output_dim).clone()
-        low_t = torch.as_tensor(low, dtype=torch.float).expand(output_dim).clone()
-        high_t = torch.as_tensor(high, dtype=torch.float).expand(output_dim).clone()
+        low_t = torch.atleast_1d(torch.as_tensor(low, dtype=torch.float)).clone()
+        high_t = torch.atleast_1d(torch.as_tensor(high, dtype=torch.float)).clone()
         if not (high_t > low_t).all():
             raise ValueError("Every upper action bound must be above its lower bound.")
         # not in the state dict: the bounds are configuration, and older checkpoints carry none
@@ -966,7 +966,7 @@ class SquashedTanhGaussianDistribution(Distribution):
         base = self._distribution.log_prob(pre_tanh)  # type: ignore
         jac = 2.0 * (math.log(2.0) - pre_tanh - torch.nn.functional.softplus(-2.0 * pre_tanh))
         logp = (base - jac).sum(dim=-1)
-        return logp if self.unit_log_prob else logp - torch.log(self._scale).sum()
+        return logp if self.unit_log_prob else logp - torch.log(self._scale).expand(self.output_dim).sum()
 
     def sample(self, std_clip: float | None = None) -> torch.Tensor:
         """Reparameterized sample of a squashed action (``std_clip`` accepted for interface compat, unused)."""

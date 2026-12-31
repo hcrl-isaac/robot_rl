@@ -402,3 +402,23 @@ class TestBetaDistribution:
         dist.log_prob(samples).sum().backward()
         assert mlp_output.grad is not None
         assert not torch.all(mlp_output.grad == 0)
+
+
+def test_squashed_gaussian_with_a_range_per_dimension() -> None:
+    """Bounds may differ per action, the log-prob matches a change of variables, and the mean starts centred."""
+    low, high = [-1.0, -4.0], [1.0, 2.0]
+    dist = SquashedTanhGaussianDistribution(2, init_noise_std=0.15, low=low, high=high, init_mean_scale=1e-3)
+    mlp = torch.nn.Sequential(torch.nn.Linear(3, 2))
+    dist.init_mlp_weights(mlp)
+    dist.update(mlp(torch.randn(500, 3)))
+    actions, logp = dist.sample_and_log_prob()
+    assert (actions >= torch.tensor(low)).all() and (actions <= torch.tensor(high)).all()
+    assert torch.allclose(dist.mean.mean(0), torch.zeros(2), atol=0.05)
+    assert torch.allclose(dist.log_prob(actions), logp, atol=1e-2)
+    u = torch.atanh((actions - dist._offset) / dist._scale).requires_grad_(True)
+    grad = torch.autograd.grad(dist._squash(u).sum(), u)[0]
+    assert torch.allclose(dist.noise_sensitivity(actions), grad * 0.15, atol=1e-3)
+    unit = SquashedTanhGaussianDistribution(2, init_noise_std=0.15, low=low, high=high, unit_log_prob=True)
+    unit.update(dist._mean_pre)
+    assert torch.allclose(unit.log_prob(actions) - dist.log_prob(actions), torch.tensor(3.0).log(), atol=1e-4)
+    assert not dist.state_dict().keys() & {"_scale", "_offset"}

@@ -15,7 +15,15 @@ from tensordict import TensorDict
 from typing import Any
 
 from robot_rl.env import VecEnv
-from robot_rl.extensions import RandomNetworkDistillation, Symmetry, resolve_rnd_config, resolve_symmetry_config
+from robot_rl.extensions import (
+    RandomNetworkDistillation,
+    StyleDiscriminators,
+    Symmetry,
+    resolve_rnd_config,
+    resolve_style_config,
+    resolve_symmetry_config,
+)
+from robot_rl.extensions.style_critic import StyleCritics
 from robot_rl.models import FuseModel, MLPModel
 from robot_rl.models.sequence_estimator import SequenceEstimator
 from robot_rl.modules import TargetNetwork
@@ -94,6 +102,8 @@ class SAC:
         device: str = "cpu",
         rnd_cfg: dict | None = None,
         symmetry_cfg: dict | None = None,
+        style_cfg: dict | None = None,
+        style_critics: tuple[FuseModel, FuseModel] | None = None,
         multi_gpu_cfg: dict | None = None,
         **kwargs: Any,
     ) -> None:
@@ -116,6 +126,22 @@ class SAC:
         if symmetry_cfg is not None and (actor.is_recurrent or critic_1.is_recurrent):
             raise ValueError("Symmetry augmentation is not supported for recurrent policies.")
         self.symmetry = Symmetry(**symmetry_cfg) if symmetry_cfg else None
+
+        # Style discriminators with their own critics -- optional.
+        self.style: StyleCritics | None = None
+        if style_cfg is not None and style_critics is not None:
+            if actor.is_recurrent or self.is_multi_gpu:
+                raise ValueError("Style critics support feedforward actors on a single GPU only.")
+            self.style = StyleCritics(
+                StyleDiscriminators(device=device, **style_cfg),
+                *style_critics,
+                optimizer=resolve_optimizer(critic_optimizer),  # type: ignore[arg-type]
+                learning_rate=critic_learning_rate,
+                tau=tau,
+                gamma=gamma,
+                max_grad_norm=max_grad_norm,
+                device=device,
+            )
 
         # Models
         self.actor = actor.to(device)
@@ -222,7 +248,8 @@ class SAC:
         # Apply torch.compile to the forward+loss+backward paths.
         if compile_mode not in (None, "eager", "none") and not self.recurrent:
             self._critic_losses_and_backward = torch.compile(self._critic_losses_and_backward, mode=compile_mode)
-            self._actor_loss_and_backward = torch.compile(self._actor_loss_and_backward, mode=compile_mode)
+            if self.style is None:  # the style push differentiates twice inside, which compile does not trace
+                self._actor_loss_and_backward = torch.compile(self._actor_loss_and_backward, mode=compile_mode)
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample a stochastic action and record the transition's observation/action."""
@@ -283,6 +310,9 @@ class SAC:
         if self.rnd:
             self.rnd.update_normalization(true_next_obs)
 
+        if self.style is not None:
+            self.style.record(true_next_obs, next_terminated)
+
         rew = rewards.clone().to(self.device)
         if self.rnd:
             self.intrinsic_rewards = self.rnd.get_intrinsic_reward(true_next_obs)
@@ -310,7 +340,10 @@ class SAC:
         mean_actor_loss = torch.zeros((), device=self.device)
         mean_alpha_loss = torch.zeros((), device=self.device)
         mean_rnd_loss = torch.zeros((), device=self.device) if self.rnd else None
+        mean_logp = torch.zeros((), device=self.device)
+        mean_reward = torch.zeros((), device=self.device)
         num_actor_updates = 0
+        style_dict = self.style.update_discriminators() if self.style is not None else {}
 
         n_updates = self.num_learning_epochs * self.num_mini_batches
         for _ in range(n_updates):
@@ -328,6 +361,8 @@ class SAC:
 
             # Alpha and actor updates, delayed by policy_frequency.
             new_actions, logp = self.actor.act_and_log_prob(obs_b)
+            mean_logp += logp.detach().mean()
+            mean_reward += rewards_b.mean()
 
             if self.auto_alpha:
                 alpha_loss = -(self.log_alpha * (logp + self.target_entropy).detach()).mean()
@@ -374,7 +409,11 @@ class SAC:
             "Loss/actor": mean_actor_loss.item() / max(num_actor_updates, 1),
             "Loss/alpha": mean_alpha_loss.item() / n_updates if self.auto_alpha else 0.0,
             "Train/alpha": self.alpha,
+            "Actor/logp": mean_logp.item() / n_updates,
+            "Critic/reward": mean_reward.item() / n_updates,
         }
+        if self.style is not None:
+            loss_dict.update({**style_dict, **self.style.pop_stats()})
         if self.rnd:
             loss_dict["Loss/rnd"] = mean_rnd_loss.item() / n_updates
         return loss_dict
@@ -822,6 +861,10 @@ class SAC:
             self.reduce_parameters(self.critic_parameters)
         nn.utils.clip_grad_norm_(self.critic_parameters, self.max_grad_norm)
         self.critic_optimizer.step()
+        if self.style is not None:
+            with torch.no_grad():
+                next_actions = self.actor(next_obs_b, stochastic_output=True)
+            self.style.update_critics(batch, next_actions, self._bootstrap_discount(batch) * not_terminated)
         return critic_1_loss, critic_2_loss
 
     def _backup_alpha(self) -> torch.Tensor | float:
@@ -873,6 +916,17 @@ class SAC:
         self, obs_b: TensorDict, new_actions: torch.Tensor, logp: torch.Tensor
     ) -> torch.Tensor:
         """Compiled region: actor loss + backward (no optimizer ops, no graph breaks)."""
+        if self.style is not None:
+            unit = self.actor.distribution.noise_sensitivity(new_actions.detach()).detach()  # type: ignore[union-attr, operator]
+
+            def task_q(actions: torch.Tensor) -> torch.Tensor:
+                return torch.min(self.critic_1(obs_b, actions), self.critic_2(obs_b, actions)).view(-1)
+
+            push, q_pi = self.style.action_gradient(obs_b, new_actions, task_q, unit)
+            entropy_term = self.log_alpha.exp().detach() * logp
+            # the actions' gradient is the combined push; the value reported is the task's own actor loss
+            (entropy_term - (new_actions * push).sum(dim=-1)).mean().backward()
+            return (entropy_term.detach() - q_pi).mean()
         q1_pi = self.critic_1(obs_b, new_actions).view(-1)
         q2_pi = self.critic_2(obs_b, new_actions).view(-1)
         actor_loss = (self.log_alpha.exp().detach() * logp - torch.min(q1_pi, q2_pi)).mean()
@@ -886,6 +940,8 @@ class SAC:
         self.critic_2.train()
         if self.rnd:
             self.rnd.train()
+        if self.style is not None:
+            self.style.train()
 
     def eval_mode(self) -> None:
         """Set the actor and critics to evaluation mode."""
@@ -894,6 +950,12 @@ class SAC:
         self.critic_2.eval()
         if self.rnd:
             self.rnd.eval()
+        if self.style is not None:
+            self.style.eval()
+
+    def act_inference(self, obs: TensorDict, stochastic: bool = False) -> torch.Tensor:
+        """Return the policy's action, the squashed mean unless ``stochastic``."""
+        return self.actor(obs, stochastic_output=stochastic)
 
     def get_policy(self) -> MLPModel:
         """Return the actor (policy) model."""
@@ -990,6 +1052,11 @@ class SAC:
             saved["alpha_optimizer_state_dict"] = self.alpha_optimizer.state_dict()
         if self.rnd:
             saved["rnd_state_dict"] = self.rnd.state_dict()
+        if self.style is not None:
+            saved["style_state_dict"] = self.style.state_dict()
+            saved["style_discriminators_state_dict"] = self.style.discriminators.state_dict()
+            saved["style_optimizer_state_dict"] = self.style.optimizer.state_dict()
+            saved["style_discriminator_optimizer_state_dict"] = self.style.discriminators.optimizer.state_dict()
         if self.estimator is not None:
             saved["estimator_state_dict"] = self.estimator.state_dict()
         return saved
@@ -1016,6 +1083,14 @@ class SAC:
                 self.alpha = self.log_alpha.exp().item()
         if load_cfg.get("rnd") and self.rnd and "rnd_state_dict" in loaded_dict:
             self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
+        if load_cfg.get("critic") and self.style is not None and "style_state_dict" in loaded_dict:
+            self.style.load_state_dict(loaded_dict["style_state_dict"], strict=strict)
+            self.style.discriminators.load_state_dict(loaded_dict["style_discriminators_state_dict"], strict=strict)
+            if load_cfg.get("optimizer"):
+                self.style.optimizer.load_state_dict(loaded_dict["style_optimizer_state_dict"])
+                self.style.discriminators.optimizer.load_state_dict(
+                    loaded_dict["style_discriminator_optimizer_state_dict"]
+                )
         if self.estimator is not None and "estimator_state_dict" in loaded_dict:
             self.estimator.load_state_dict(loaded_dict["estimator_state_dict"], strict=strict)
         return load_cfg.get("iteration", False)
@@ -1060,11 +1135,19 @@ class SAC:
         default_sets = ["actor", "critic"]
         if cfg["algorithm"].get("rnd_cfg") is not None:
             default_sets.append("rnd_state")
+        style_cfg = cfg["algorithm"].get("style_cfg")
+        if style_cfg is not None:
+            default_sets.append("style")
+            style_cfg["load_experts"] = style_cfg.get("load_experts", True) and not inference
         cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], default_sets)
         cfg["algorithm"] = resolve_rnd_config(cfg["algorithm"], obs, cfg["obs_groups"], env)
         cfg["algorithm"] = resolve_symmetry_config(cfg["algorithm"], env)
+        cfg["algorithm"] = resolve_style_config(cfg["algorithm"], obs, cfg["obs_groups"])
 
         num_actions = env.num_actions
+        if cfg["algorithm"].pop("action_range_from_env", False):
+            low, high, start = env.action_range  # type: ignore[attr-defined]
+            cfg["actor"]["distribution_cfg"].update(low=low.tolist(), high=high.tolist(), start=start.tolist())
         estimator_hidden_dim = cfg["algorithm"].pop("estimator_hidden_dim", 128)
         aux_group = cfg["algorithm"].get("aux_obs_group")
         if aux_group is not None:
@@ -1080,6 +1163,16 @@ class SAC:
         critic_2: FuseModel = critic_class(
             obs, cfg["obs_groups"], "critic", input_dims=[critic_in], output_dim=1, **cfg["critic"]
         ).to(device)
+
+        style_critics = None
+        reward_groups: list[str] = []
+        if style_cfg is not None:
+            style_critics = tuple(
+                critic_class(obs, cfg["obs_groups"], "critic", input_dims=[num_actions], output_dim=1, **cfg["critic"])
+                for _ in range(2)
+            )
+            gates = [e.get("gate_group") for e in style_cfg["experts"]]
+            reward_groups = list(dict.fromkeys([*style_cfg["group_dims"], *(g for g in gates if g is not None)]))
 
         estimator = None
         estimator_group = cfg["algorithm"].get("estimator_obs_group")
@@ -1098,10 +1191,17 @@ class SAC:
                 "hidden_layers": rnn.num_layers,
                 "hidden_is_lstm": actor.rnn.is_lstm,  # type: ignore[attr-defined]
             }
+        stored_obs, next_only = obs, []
+        half = cfg["algorithm"].pop("replay_half_precision", False)
+        if style_cfg is not None:
+            # flags and rewards' inputs are read after the step only; groups nothing reads are not stored
+            read = [*actor.obs_groups, *critic_1.obs_groups]
+            next_only = [g for g in reward_groups if g not in read]
+            stored_obs = obs.select(*dict.fromkeys([*read, *reward_groups]))
         replay_buffer = ReplayBuffer(
             env.num_envs,
             capacity_per_env,
-            obs,
+            stored_obs,
             [num_actions],
             z_dim=0,
             batch_size=cfg["algorithm"].get("mini_batch_size", 256),
@@ -1110,6 +1210,9 @@ class SAC:
             n_steps=cfg["algorithm"].get("n_steps", 1),
             gamma=cfg["algorithm"].get("gamma", 0.99),
             obs_quantize=cfg["algorithm"].get("replay_obs_quantize"),
+            obs_dtypes={k: torch.float16 for k, v in stored_obs.items() if v.dtype == torch.float32} if half else None,
+            step_obs_groups=reward_groups,
+            next_only_groups=next_only,
             **hidden_kwargs,
         )
 
@@ -1121,6 +1224,7 @@ class SAC:
             num_actions,
             device=device,
             estimator=estimator,
+            style_critics=style_critics,
             **cfg["algorithm"],
             multi_gpu_cfg=cfg.get("multi_gpu"),
         )

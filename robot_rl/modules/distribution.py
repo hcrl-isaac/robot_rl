@@ -11,6 +11,7 @@ import math
 import numpy as np
 import torch
 import torch.nn as nn
+from collections.abc import Sequence
 from torch.distributions import Beta, Normal
 from typing import Any
 
@@ -886,10 +887,13 @@ class SquashedTanhGaussianDistribution(Distribution):
         log_std_min: float = -20.0,
         log_std_max: float = 2.0,
         learn_std: bool = True,
-        low: float = -1.0,
-        high: float = 1.0,
+        low: float | Sequence[float] = -1.0,
+        high: float | Sequence[float] = 1.0,
         eps: float = 1e-6,
         state_dependent_std: bool = False,
+        init_mean_scale: float | None = None,
+        unit_log_prob: bool = False,
+        start: float | Sequence[float] = 0.0,
     ) -> None:
         """Initialize the squashed-tanh Gaussian distribution module.
 
@@ -899,11 +903,16 @@ class SquashedTanhGaussianDistribution(Distribution):
             log_std_min: Lower clamp on the log standard deviation.
             log_std_max: Upper clamp on the log standard deviation.
             learn_std: Whether the std is learnable. If False it is held fixed at ``init_noise_std``.
-            low: Lower bound of the squashed action range.
-            high: Upper bound of the squashed action range.
+            low: Lower bound of the squashed action range, one value or one per dimension.
+            high: Upper bound of the squashed action range, one value or one per dimension.
             eps: Small tolerance for the ``atanh`` inversion in :meth:`log_prob`.
             state_dependent_std: Whether the MLP outputs the log-std per state (after the mean) instead of the
                 learnable parameter.
+            init_mean_scale: Std of the mean head's initial weights, with its bias set so that every action starts
+                near ``start``. None keeps the default initialization.
+            unit_log_prob: Give densities of the action rescaled to ``[-1, 1]``, so that a target entropy means the
+                same whatever the ranges are.
+            start: Where ``init_mean_scale`` starts the actions, one value or one per dimension; kept off the bounds.
         """
         super().__init__(output_dim)
         self.state_dependent_std = state_dependent_std
@@ -915,8 +924,16 @@ class SquashedTanhGaussianDistribution(Distribution):
         self.log_std_min = float(log_std_min)
         self.log_std_max = float(log_std_max)
         self._eps = eps
-        self._scale = (high - low) / 2
-        self._offset = (high + low) / 2
+        self.init_mean_scale = init_mean_scale
+        self.unit_log_prob = unit_log_prob
+        self._start = torch.as_tensor(start, dtype=torch.float).expand(output_dim).clone()
+        low_t = torch.as_tensor(low, dtype=torch.float).expand(output_dim).clone()
+        high_t = torch.as_tensor(high, dtype=torch.float).expand(output_dim).clone()
+        if not (high_t > low_t).all():
+            raise ValueError("Every upper action bound must be above its lower bound.")
+        # not in the state dict: the bounds are configuration, and older checkpoints carry none
+        self.register_buffer("_scale", (high_t - low_t) / 2, persistent=False)
+        self.register_buffer("_offset", (high_t + low_t) / 2, persistent=False)
 
         self._mean_pre: torch.Tensor | None = None  # pre-squash mean (MLP output)
         self._std: torch.Tensor | None = None
@@ -948,7 +965,8 @@ class SquashedTanhGaussianDistribution(Distribution):
         """
         base = self._distribution.log_prob(pre_tanh)  # type: ignore
         jac = 2.0 * (math.log(2.0) - pre_tanh - torch.nn.functional.softplus(-2.0 * pre_tanh))
-        return (base - jac - math.log(self._scale)).sum(dim=-1)
+        logp = (base - jac).sum(dim=-1)
+        return logp if self.unit_log_prob else logp - torch.log(self._scale).sum()
 
     def sample(self, std_clip: float | None = None) -> torch.Tensor:
         """Reparameterized sample of a squashed action (``std_clip`` accepted for interface compat, unused)."""
@@ -958,6 +976,11 @@ class SquashedTanhGaussianDistribution(Distribution):
         """Reparameterized ``(action, log_prob)`` from a single pre-squash draw (the SAC actor-update path)."""
         pre_tanh = self._distribution.rsample()  # type: ignore
         return self._squash(pre_tanh), self._log_prob_from_pre_tanh(pre_tanh)
+
+    def noise_sensitivity(self, outputs: torch.Tensor) -> torch.Tensor:
+        """How far each action dimension moves per unit of its standardized Gaussian noise, at ``outputs``."""
+        t = (outputs - self._offset) / self._scale
+        return self._scale * (1.0 - t.square()).clamp_min(0.0) * self._std  # type: ignore[operator]
 
     def log_prob(self, outputs: torch.Tensor) -> torch.Tensor:
         """Log-prob of an arbitrary squashed action, inverting the squash with ``atanh`` (less precise)."""
@@ -979,9 +1002,14 @@ class SquashedTanhGaussianDistribution(Distribution):
         return self.output_dim * (2 if self.state_dependent_std else 1)
 
     def init_mlp_weights(self, mlp: nn.Module) -> None:
-        """Start a per-state std at ``init_noise_std`` in every state."""
+        """Start a per-state std at ``init_noise_std`` in every state, and the mean near zero when asked to."""
+        head = [m for m in mlp.modules() if isinstance(m, nn.Linear)][-1]
+        if self.init_mean_scale is not None:
+            torch.nn.init.normal_(head.weight[: self.output_dim], std=self.init_mean_scale)
+            start = ((self._start - self._offset.cpu()) / self._scale.cpu()).clamp(-0.95, 0.95)
+            with torch.no_grad():
+                head.bias[: self.output_dim] = torch.atanh(start).to(head.bias)
         if self.state_dependent_std:
-            head = [m for m in mlp.modules() if isinstance(m, nn.Linear)][-1]
             torch.nn.init.zeros_(head.weight[self.output_dim :])
             torch.nn.init.constant_(head.bias[self.output_dim :], self.init_log_std)
 
@@ -1203,10 +1231,10 @@ class _ClampedDeterministicOutput(nn.Module):
 class _TanhScaledDeterministicOutput(nn.Module):
     """Exportable module that returns ``scale * tanh(mlp_output) + offset`` over the first ``dim`` outputs."""
 
-    def __init__(self, scale: float, offset: float, dim: int | None = None) -> None:
+    def __init__(self, scale: float | torch.Tensor, offset: float | torch.Tensor, dim: int | None = None) -> None:
         super().__init__()
-        self.scale = scale
-        self.offset = offset
+        self.register_buffer("scale", torch.as_tensor(scale, dtype=torch.float).detach().clone())
+        self.register_buffer("offset", torch.as_tensor(offset, dtype=torch.float).detach().clone())
         self.dim = dim
 
     def forward(self, mlp_output: torch.Tensor) -> torch.Tensor:

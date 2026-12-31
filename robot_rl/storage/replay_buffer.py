@@ -72,6 +72,9 @@ class ReplayBuffer:
             hidden: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
             bootstrap_observations: TensorDict | None = None,
             bootstrap_hidden: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
+            step_next_observations: TensorDict | None = None,
+            step_discounts: torch.Tensor | None = None,
+            step_terminated: torch.Tensor | None = None,
         ) -> None:
             """Initialize a batch container over rollout data."""
             self.observations: TensorDict = observations
@@ -103,6 +106,12 @@ class ReplayBuffer:
             """Observation of the step whose next observation is bootstrapped from (n-step); ``None`` = this step's."""
             self.bootstrap_hidden = bootstrap_hidden
             """Stored recurrent state before that bootstrap step; ``None`` = ``hidden``."""
+            self.step_next_observations = step_next_observations
+            """``step_obs_groups`` after every aggregated step, ``(B, n)``; ``None`` if the buffer names no groups."""
+            self.step_discounts = step_discounts
+            """``(B, n)`` weight of each step in the n-step return; 0 past the first episode end."""
+            self.step_terminated = step_terminated
+            """``(B, n)`` true-termination flags, whose next observation is the following episode's first."""
 
     class SequenceBatch:
         """A time-major batch of contiguous per-env windows, for recurrent updates.
@@ -171,6 +180,8 @@ class ReplayBuffer:
         hidden_is_lstm: bool = False,
         obs_dtypes: dict[str, torch.dtype] | None = None,
         obs_quantize: dict[str, tuple[float, float]] | None = None,
+        step_obs_groups: list[str] | None = None,
+        next_only_groups: list[str] | None = None,
     ) -> None:
         """Initialize the buffer storage.
 
@@ -195,6 +206,9 @@ class ReplayBuffer:
                 sampled back in the group's own dtype. Groups not named are stored as given.
             obs_quantize: ``(low, high)`` value range of the named observation groups, stored as ``uint8`` in 256
                 levels over that range and read back in the group's own dtype; values outside it are clamped.
+            step_obs_groups: Groups whose next observation is returned for every step of an (n-step) sample, so a
+                reward can be recomputed from them at sampling time.
+            next_only_groups: Groups stored for the next observation alone.
         """
         # store inputs
         self.num_envs = num_envs
@@ -204,6 +218,7 @@ class ReplayBuffer:
         self.keep_terminal = keep_terminal
         self.n_steps = n_steps
         self.gamma = gamma
+        self.step_obs_groups = list(step_obs_groups or [])
         if n_steps > 1 and not keep_terminal:
             raise ValueError("n_steps > 1 requires keep_terminal=True (n-step needs the per-env time sequence).")
 
@@ -224,6 +239,9 @@ class ReplayBuffer:
         self.rewards = torch.zeros(self.capacity, device=self.device)
         self.context = torch.zeros(self.capacity, z_dim, device=self.device)
         self.next_observations: TensorDict = self.observations.clone()
+        for key in next_only_groups or []:
+            # e.g. what a reward is recomputed from: no network reads it at the current step
+            del self.observations[key]
         self.next_terminated = torch.zeros(self.capacity, 1, device=self.device).byte()
         self.dones = torch.zeros(self.capacity, 1, device=self.device).byte()  # episode ends (n-step boundaries)
         self.gammas = torch.zeros(self.capacity, 1, device=self.device)
@@ -273,8 +291,10 @@ class ReplayBuffer:
             )
 
         buf_idxs = (torch.arange(0, num_valid, device=self.device) + self._curr_idx) % self.capacity
-        self.observations.update_at_(self._stored(transition.observations[valid_idxs]), buf_idxs)  # type: ignore
-        self.next_observations.update_at_(self._stored(transition.next_observations[valid_idxs]), buf_idxs)  # type: ignore
+        self.observations.update_at_(self._stored(transition.observations[valid_idxs], self.observations), buf_idxs)  # type: ignore
+        self.next_observations.update_at_(
+            self._stored(transition.next_observations[valid_idxs], self.next_observations), buf_idxs
+        )  # type: ignore
         self.actions.index_copy_(0, buf_idxs, transition.actions[valid_idxs].to(self.device))  # type: ignore
         self.rewards.index_copy_(0, buf_idxs, transition.rewards[valid_idxs].to(self.device))  # type: ignore
         self.context.index_copy_(0, buf_idxs, transition.context[valid_idxs].to(self.device))  # type: ignore
@@ -298,14 +318,18 @@ class ReplayBuffer:
             self._is_full = True
             self._curr_idx -= self.capacity
 
-    def _stored(self, observations: TensorDict) -> TensorDict:
-        """``observations`` on the storage device, each group in its storage dtype."""
-        out = observations.to(self.device)
-        for key, value in self.observations.items():
+    def _stored(self, observations: TensorDict, storage: TensorDict) -> TensorDict:
+        """The groups of ``observations`` that ``storage`` holds, on its device and in its dtypes."""
+        out = observations.select(*storage.keys()).to(self.device)
+        for key, value in storage.items():
             if key in self._quantize:
                 low, high = self._quantize[key]
                 out[key] = ((out[key] - low) * (255.0 / (high - low))).round().clamp(0, 255).to(torch.uint8)
             elif out[key].dtype != value.dtype:
+                if value.dtype.is_floating_point and out[key].is_floating_point():
+                    # a value past the storage range would come back infinite
+                    limit = torch.finfo(value.dtype).max
+                    out[key] = out[key].clamp(-limit, limit)
                 out[key] = out[key].to(value.dtype)
         return out
 
@@ -346,6 +370,14 @@ class ReplayBuffer:
         # Sample indices from uniform distribution
         self._indices.random_(0, len(self))
 
+        steps = {}
+        if self.step_obs_groups:
+            idx = self._indices.unsqueeze(-1)
+            steps = {
+                "step_next_observations": self._read(self.next_observations, idx, device, self.step_obs_groups),
+                "step_discounts": torch.ones(idx.shape, device=device or self.device),
+                "step_terminated": self.next_terminated[idx].squeeze(-1).to(device),
+            }
         return ReplayBuffer.Batch(
             self._read(self.observations, self._indices, device),
             self._read(self.next_observations, self._indices, device),
@@ -355,6 +387,10 @@ class ReplayBuffer:
             self.context[self._indices].to(device),
             self.next_terminated[self._indices].to(device),
             hidden=self._gather_hidden(self._indices, device) if self.hidden is not None else None,
+            effective_n_steps=torch.ones(len(self._indices), 1, dtype=torch.long, device=device or self.device)
+            if self.n_steps > 1
+            else None,
+            **steps,
         )
 
     def _sample_nstep(self, device: str | None = None, obs_groups: Iterable[str] | None = None) -> Batch | None:
@@ -416,6 +452,13 @@ class ReplayBuffer:
         first_done = torch.where(no_dones, torch.full_like(first_done, self.n_steps - 1), first_done)
         effective_n = (first_done + 1).unsqueeze(-1).long()  # [B, 1]
         final_flat = step_flat.gather(1, first_done.unsqueeze(-1)).squeeze(-1)  # [B]
+        steps = {}
+        if self.step_obs_groups:
+            steps = {
+                "step_next_observations": self._read(self.next_observations, step_flat, device, self.step_obs_groups),
+                "step_discounts": (done_masks * discounts.view(1, -1)).to(device),
+                "step_terminated": self.next_terminated[step_flat].squeeze(-1).to(device),
+            }
 
         return ReplayBuffer.Batch(
             self._read(self.observations, start_flat, device, obs_groups),
@@ -429,6 +472,7 @@ class ReplayBuffer:
             hidden=self._gather_hidden(start_flat, device) if self.hidden is not None else None,
             bootstrap_observations=self._read(self.observations, final_flat, device),
             bootstrap_hidden=self._gather_hidden(final_flat, device) if self.hidden is not None else None,
+            **steps,
         )
 
     def sample_sequences(

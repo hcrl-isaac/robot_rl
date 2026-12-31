@@ -184,13 +184,17 @@ class StyleDiscriminators(nn.Module):
             return [None] * self.num_experts
         return [None if group is None else obs[group].reshape(-1) > 0.5 for group in self.gate_groups]
 
-    def compute_rewards(self, obs: TensorDict) -> torch.Tensor:
+    def compute_rewards(self, obs: TensorDict, update_statistics: bool = True) -> torch.Tensor:
         """Per-expert style rewards for the current transitions, shape ``(num_envs, num_experts)``.
 
         A reward is ``max(0, 1 - (D - 1)^2 / 4)`` in [0, 1]; with ``reward_normalization`` it is standardized
         over the states the stream pays on, and the task stream carries the positive per-step floor.
+
+        ``update_statistics=False`` scores without moving the weight schedule or the reward statistics, for
+        replayed transitions that were already counted when they were collected.
         """
-        self.reward_steps += 1
+        if update_statistics:
+            self.reward_steps += 1
         if self.weight_scheduler is not None:
             self.weight = self.weight_scheduler(step=self.reward_steps, **self.weight_scheduler_params)
         else:
@@ -214,7 +218,7 @@ class StyleDiscriminators(nn.Module):
                     # only the rows the stream pays on: normalizing over the whole batch leaves the in-gate
                     # reward a non-zero mean the gated critic reads as a regime signal
                     rows = column if gates[k] is None else column[gates[k]]
-                    if rows.numel():
+                    if update_statistics and rows.numel():
                         norm.update(rows)  # type: ignore[operator]
                 columns.append(norm(column))
             rewards = torch.cat(columns, dim=-1).clamp(-self.reward_clip, self.reward_clip)

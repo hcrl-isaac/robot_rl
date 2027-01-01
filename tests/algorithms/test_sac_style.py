@@ -111,6 +111,28 @@ def test_style_return_follows_the_current_discriminators(tmp_path: Path) -> None
     assert not torch.allclose(alg.style.rewards(batch), got)
 
 
+@pytest.mark.parametrize("n_steps", [1, 3])
+def test_style_gamma_discounts_style_alone(tmp_path: Path, n_steps: int) -> None:
+    """A style discount equals training the style critics with that task discount, and leaves the task's alone."""
+    short, env = _build(tmp_path, n_steps=n_steps, style_gamma=0.5)
+    _collect(short, env)
+    buf = short.replay_buffer
+    batch = buf._nstep_batch(torch.arange(6), torch.arange(6)) if n_steps > 1 else buf.sample_mini_batch("cpu")
+    buf.gamma = 0.5
+    torch.manual_seed(0)
+    batch_half = buf._nstep_batch(torch.arange(6), torch.arange(6)) if n_steps > 1 else batch
+    plain, _ = _build(tmp_path, n_steps=n_steps, gamma=0.5)
+    plain.style.load_state_dict(short.style.state_dict())
+    plain.style.discriminators.load_state_dict(short.style.discriminators.state_dict())
+    assert torch.allclose(short.style.rewards(batch), plain.style.rewards(batch_half))
+    losses = []
+    for alg, b in ((short, batch), (plain, batch_half)):
+        alg.style.update_critics(b, torch.zeros_like(b.actions), alg._bootstrap_discount(b))
+        losses.append(alg.style.pop_stats()["Loss/style_critic"])
+    assert losses[0] == pytest.approx(losses[1], rel=1e-5)
+    assert short.gamma == 0.99
+
+
 def _linear_critics(alg: SAC, task: torch.Tensor, style: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the combined push when both critics are linear in the action with the given gradients."""
     alg.style.critic_1.forward = lambda obs, a: (a * style).sum(-1, keepdim=True)

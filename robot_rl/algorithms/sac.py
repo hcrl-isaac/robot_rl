@@ -103,6 +103,7 @@ class SAC:
         rnd_cfg: dict | None = None,
         symmetry_cfg: dict | None = None,
         style_cfg: dict | None = None,
+        style_gamma: float | None = None,
         style_critics: tuple[FuseModel, FuseModel] | None = None,
         multi_gpu_cfg: dict | None = None,
         **kwargs: Any,
@@ -139,6 +140,7 @@ class SAC:
                 learning_rate=critic_learning_rate,
                 tau=tau,
                 gamma=gamma,
+                style_gamma=style_gamma,
                 max_grad_norm=max_grad_norm,
                 device=device,
             )

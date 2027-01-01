@@ -43,6 +43,7 @@ class StyleCritics(nn.Module):
         tau: float,
         gamma: float,
         max_grad_norm: float,
+        style_gamma: float | None = None,
         scale_momentum: float = 0.01,
         device: str = "cpu",
     ) -> None:
@@ -55,8 +56,11 @@ class StyleCritics(nn.Module):
             optimizer: Optimizer class of the critics.
             learning_rate: Learning rate of the critics.
             tau: Polyak coefficient of their targets.
-            gamma: Discount factor.
+            gamma: Discount factor of the sampled batches, the task's.
             max_grad_norm: Gradient-norm clip of the critics.
+            style_gamma: Discount factor of the style return; None uses ``gamma``. A style reward is never negative, so
+                with a long horizon its value is mostly how long the robot stays where some expert pays, which can
+                outweigh leaving for the task. A short horizon keeps the push about how to move now.
             scale_momentum: Update rate of the running gradient magnitudes.
             device: Device.
         """
@@ -69,7 +73,8 @@ class StyleCritics(nn.Module):
         self.critic_2_target = TargetNetwork(self.critic_2, tau).to(device)
         self.critic_parameters = [*self.critic_1.parameters(), *self.critic_2.parameters()]
         self.optimizer = optimizer(self.critic_parameters, lr=learning_rate)
-        self.gamma = gamma
+        # a batch arrives discounted by gamma; each step is rediscounted by this to its power
+        self.rediscount = 1.0 if style_gamma is None else style_gamma / gamma
         self.max_grad_norm = max_grad_norm
         self.scale_momentum = scale_momentum
         # running mean square of each critic's gradient w.r.t. the standardized action noise; negative = no data yet
@@ -133,6 +138,7 @@ class StyleCritics(nn.Module):
             raise ValueError("The replay buffer must be built with step_obs_groups to score style.")
         scores = self.discriminators.compute_rewards(obs.reshape(-1), update_statistics=False)
         per_step = (scores * self.discriminators.stream_weights).sum(dim=-1).view_as(discounts)
+        discounts = discounts * self.rediscount ** torch.arange(discounts.shape[1], device=discounts.device)
         # a terminated step's next observation is the next episode's spawn
         return (per_step * (1.0 - terminated.float()) * discounts).sum(dim=-1)
 
@@ -142,11 +148,13 @@ class StyleCritics(nn.Module):
         Args:
             batch: Sampled batch.
             next_actions: The policy's actions at ``batch.next_observations``.
-            discount: Discount of the bootstrap value, zero after a true termination.
+            discount: The task's discount of the bootstrap value, zero after a true termination.
         """
         obs, next_obs = batch.observations, batch.next_observations
         with torch.no_grad():
             rewards = self.rewards(batch)
+            steps = batch.effective_n_steps
+            discount = discount * self.rediscount ** (1.0 if steps is None else steps.view(-1).float())
             q_next = torch.min(
                 self.critic_1_target(next_obs, next_actions), self.critic_2_target(next_obs, next_actions)
             ).view(-1)

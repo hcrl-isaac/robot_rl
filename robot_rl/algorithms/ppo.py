@@ -305,7 +305,7 @@ class PPO:
 
         # Bootstrapping on time outs
         if "time_outs" in extras:
-            self.transition.rewards += self.gamma * torch.squeeze(
+            self.transition.rewards += self._stream_gamma(self.device) * torch.squeeze(
                 self.transition.values * extras["time_outs"].unsqueeze(1).to(self.device),  # type: ignore
                 1,
             )
@@ -322,6 +322,12 @@ class PPO:
         self.actor.reset(do_reset)
         self.critic.reset(do_reset)
         return trial_dones.nonzero(as_tuple=False).squeeze(1) if self.meta_rl else None
+
+    def _stream_gamma(self, device: str | torch.device) -> float | torch.Tensor:
+        """Discount factor: one for all reward streams, or ``(streams,)`` when style has its own."""
+        if self.style is None or self.style.gamma is None:
+            return self.gamma
+        return torch.tensor([self.gamma] + [self.style.gamma] * self.style.num_experts, device=device)
 
     def compute_returns(self, obs: TensorDict) -> None:
         """Compute return and advantage targets from stored transitions."""
@@ -342,6 +348,7 @@ class PPO:
         # GAE runs over storage tensors; bring the bootstrap value to the storage device.
         last_values = last_values.to(st.device)
         # Compute returns and advantages
+        gamma = self._stream_gamma(st.device)
         advantage = 0
         for step in reversed(range(st.num_transitions_per_env)):
             # If we are at the last step, bootstrap the return value
@@ -349,9 +356,9 @@ class PPO:
             # 1 if we are not in a terminal state, 0 otherwise
             next_is_not_terminal = 1.0 - st.dones[step].float()
             # TD error: r_t + gamma * V(s_{t+1}) - V(s_t)
-            delta = st.rewards[step] + next_is_not_terminal * self.gamma * next_values - st.values[step]
+            delta = st.rewards[step] + next_is_not_terminal * gamma * next_values - st.values[step]
             # Advantage: A(s_t, a_t) = delta_t + gamma * lambda * A(s_{t+1}, a_{t+1})
-            advantage = delta + next_is_not_terminal * self.gamma * self.lam * advantage
+            advantage = delta + next_is_not_terminal * gamma * self.lam * advantage
             # Return: R_t = A(s_t, a_t) + V(s_t)
             st.returns[step] = advantage + st.values[step]
         # Compute the advantages

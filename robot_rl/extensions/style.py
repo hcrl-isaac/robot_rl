@@ -44,6 +44,7 @@ class StyleDiscriminators(nn.Module):
         selection: str = "gates",
         task_priority: float | None = None,
         state_weighting: bool = False,
+        gamma: float | None = None,
         reward_clip: float = 5.0,
         load_experts: bool = True,
         device: str = "cpu",
@@ -77,6 +78,8 @@ class StyleDiscriminators(nn.Module):
                 exceeds this magnitude and points the other way, so style decides only where the task is indifferent.
             state_weighting: Fade the style advantage per state by how far it pushes the policy against the task
                 (see :class:`StyleAgreement`, which PPO builds and trains).
+            gamma: Discount of the style streams; None uses the algorithm's. A short horizon credits an action with
+                the style of the next few steps, not with how long a later stay in the expert's states keeps paying.
             reward_clip: Symmetric clip on the normalized style rewards.
             load_experts: Load the expert datasets (False for inference-only use; ``update`` then fails).
             device: Device.
@@ -115,6 +118,7 @@ class StyleDiscriminators(nn.Module):
         self.selection = selection
         self.task_priority = task_priority
         self.state_weighting = state_weighting
+        self.gamma = gamma
         self.paid: list[torch.Tensor | None] = [None] * len(experts)
         self.reward_clip = reward_clip
         self.state_normalization = state_normalization

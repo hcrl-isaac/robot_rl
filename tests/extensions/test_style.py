@@ -652,6 +652,24 @@ class TestArbitration:
         assert torch.sign(ppo.storage.advantages[overruled]).eq(torch.sign(task[overruled])).all()
         assert ppo.style_overruled == pytest.approx(overruled.float().mean().item())
 
+    def test_style_gamma_discounts_only_the_style_streams(self, tmp_path: Path) -> None:
+        """A style discount of 0 makes style returns the immediate rewards and leaves the task returns alone."""
+        ppo, obs = _build_style_ppo(tmp_path)
+        ppo.train_mode()
+        for step in range(NUM_STEPS):
+            ppo.act(obs)
+            extras = {"time_outs": torch.ones(NUM_ENVS)} if step == 0 else {}
+            dones = torch.full((NUM_ENVS,), int(step == 0), dtype=torch.uint8)
+            ppo.style.gamma = 0.0
+            ppo.process_env_step(_obs(), torch.randn(NUM_ENVS), dones, extras)
+        ppo.compute_returns(obs)
+        short = ppo.storage.returns.clone()
+        assert torch.allclose(short[..., 1:], ppo.storage.rewards[..., 1:], atol=1e-5)
+        ppo.style.gamma = None
+        ppo.compute_returns(obs)
+        assert torch.allclose(short[..., 0], ppo.storage.returns[..., 0], atol=1e-5)
+        assert not torch.allclose(short[..., 1:], ppo.storage.returns[..., 1:], atol=1e-3)
+
 
 class TestStyleAgreement:
     """Tests for the learned per-state style weight."""

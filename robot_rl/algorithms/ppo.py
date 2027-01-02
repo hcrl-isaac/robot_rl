@@ -64,6 +64,7 @@ class PPO:
         desired_kl: float = 0.01,
         normalize_advantage_per_mini_batch: bool = False,
         adaptive_lr_once_per_iteration: bool = False,
+        kl_sample_cap: float | None = None,
         device: str = "cpu",
         # Optional shared memory module (consumed by both actor and critic as heads)
         memory: nn.Module | None = None,
@@ -189,6 +190,8 @@ class PPO:
         self.desired_kl = desired_kl
         self.schedule = schedule
         self.adaptive_lr_once_per_iteration = adaptive_lr_once_per_iteration
+        # a few samples with a huge KL would otherwise hold the learning rate of the whole batch at its floor
+        self.kl_sample_cap = kl_sample_cap
         self.learning_rate = learning_rate
         # Bounds for the adaptive LR schedule (both the per-minibatch and once-per-iteration paths).
         self.max_learning_rate = max_learning_rate
@@ -480,6 +483,8 @@ class PPO:
             # Compute KL divergence (always, for logging) and adapt the learning rate if scheduled
             with torch.inference_mode():
                 kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)  # type: ignore
+                if self.kl_sample_cap is not None:
+                    kl = kl.clamp(max=self.kl_sample_cap)
                 kl_mean = torch.mean(kl)
 
                 # Reduce the KL divergence across all GPUs

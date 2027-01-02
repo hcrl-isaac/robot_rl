@@ -359,6 +359,25 @@ class TestAdaptiveLearningRate:
         assert ppo.learning_rate > initial_lr
         assert ppo.learning_rate == min(1e-2, initial_lr * 1.5)
 
+    @pytest.mark.parametrize(("cap", "rises"), [(None, False), (0.5, True)])
+    def test_kl_sample_cap_ignores_a_few_extreme_samples(self, cap: float | None, rises: bool) -> None:
+        """One sample with a huge KL cuts the LR of a batch that barely moved, unless each sample's KL is capped."""
+        ppo, obs = _build_ppo(schedule="adaptive", desired_kl=1.0, learning_rate=1e-3)
+        ppo.kl_sample_cap = cap
+        for _ in range(NUM_STEPS):
+            ppo.act(obs)
+            ppo.process_env_step(obs, torch.randn(NUM_ENVS), torch.zeros(NUM_ENVS), {})
+        ppo.compute_returns(obs)
+
+        def one_outlier(old: tuple[torch.Tensor, ...], new: tuple[torch.Tensor, ...]) -> torch.Tensor:
+            kl = torch.full((old[0].shape[0],), 1e-3)
+            kl[0] = 1e6
+            return kl
+
+        ppo.actor.get_kl_divergence = one_outlier
+        ppo.update()
+        assert (ppo.learning_rate > 1e-3) is rises
+
     def test_lr_unchanged_in_stable_range(self) -> None:
         """LR should remain unchanged when KL is in [desired_kl/2, 2*desired_kl]."""
         ppo, _obs = _build_ppo(schedule="adaptive", desired_kl=0.01, learning_rate=1e-3)
